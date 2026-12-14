@@ -27,6 +27,9 @@ import recurringRoutes from './modules/recurring/recurring.routes';
 import auditRoutes from './modules/audit/audit.routes';
 import importsRoutes from './modules/imports/imports.routes';
 import notificationsRoutes from './modules/notifications/notifications.routes';
+import loansRoutes from './modules/loans/loans.routes';
+import fixedDepositsRoutes from './modules/fixedDeposits/fixedDeposits.routes';
+import smsAuditRoutes from './modules/smsAudit/smsAudit.routes';
 import { errorHandler, notFound } from './utils/errors';
 import { healthResponse, readinessResponse } from './utils/openapi';
 import { prisma } from './config/db';
@@ -137,7 +140,7 @@ export function buildApp() {
   app.register(multipart, {
     limits: {
       files: 1,
-      fileSize: 1024 * 1024,
+      fileSize: 10 * 1024 * 1024,
     },
   });
   app.register(healthRoutes);
@@ -159,6 +162,9 @@ export function buildApp() {
   app.register(auditRoutes, { prefix: '/api/audit' });
   app.register(importsRoutes, { prefix: '/api/imports' });
   app.register(notificationsRoutes, { prefix: '/api/notifications' });
+  app.register(loansRoutes, { prefix: '/api/loans' });
+  app.register(fixedDepositsRoutes, { prefix: '/api/fixed-deposits' });
+  app.register(smsAuditRoutes, { prefix: '/api/sms-audit' });
 
   const cronTasks = env.ENABLE_CRON ? initCronJobs() : [];
   if (env.ENABLE_CRON) {

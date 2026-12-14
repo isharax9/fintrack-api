@@ -44,10 +44,24 @@ export const aiCommandSchema = z.object({
   command: z.string().min(1).max(300),
 });
 
+export const scanBillJsonSchema = z
+  .object({
+    imageBase64: z.string().min(1).optional(),
+    mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp']).optional(),
+    rawText: z.string().trim().min(1).max(15000).optional(),
+    accountId: z.string().cuid().optional(),
+  })
+  .refine((val) => Boolean(val.imageBase64 || val.rawText), {
+    message: 'Either imageBase64 or rawText is required',
+  })
+  .refine((val) => !val.imageBase64 || Boolean(val.mimeType), {
+    message: 'mimeType is required when imageBase64 is provided',
+  });
+
 export type CreateTransactionInput = z.infer<typeof createTransactionSchema>;
 export type UpdateTransactionInput = z.infer<typeof updateTransactionSchema>;
 export type TransactionQuery = z.infer<typeof transactionQuerySchema>;
 export type TransactionParams = z.infer<typeof transactionParamsSchema>;
 export type SmartParseInput = z.infer<typeof smartParseSchema>;
 export type AiCommandInput = z.infer<typeof aiCommandSchema>;
-
+export type ScanBillJsonInput = z.infer<typeof scanBillJsonSchema>;

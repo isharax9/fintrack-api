@@ -18,14 +18,25 @@ const mocks = vi.hoisted(() => ({
     $transaction: vi.fn(),
   },
   createAuditLog: vi.fn(),
+  parseWithGemini: vi.fn(),
+  parseReceiptWithGemini: vi.fn(),
+  parseBankSmsWithGemini: vi.fn(),
 }));
 
 vi.mock('../../config/db', () => ({ prisma: mocks.prisma }));
 vi.mock('../audit/audit.service', () => ({ createAuditLog: mocks.createAuditLog }));
+vi.mock('../../services/ai.service', () => ({
+  parseWithGemini: mocks.parseWithGemini,
+  parseReceiptWithGemini: mocks.parseReceiptWithGemini,
+  parseBankSmsWithGemini: mocks.parseBankSmsWithGemini,
+}));
 
 describe('smartParseTransaction', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.parseWithGemini.mockResolvedValue(null);
+    mocks.parseReceiptWithGemini.mockResolvedValue(null);
+    mocks.parseBankSmsWithGemini.mockResolvedValue(null);
   });
 
   it('correctly parses Sri Lankan format "12,500 Food Keells"', async () => {

@@ -1,0 +1,623 @@
+import { createHash } from 'crypto';
+import {
+  NotificationType,
+  Prisma,
+  SmsAuditStatus,
+  SmsParseSource,
+} from '@prisma/client';
+import { prisma } from '../../config/db';
+import { badRequest, conflict, notFound } from '../../utils/errors';
+import { RequestMetadata } from '../../utils/requestContext';
+import { createAuditLog } from '../audit/audit.service';
+import { createNotification } from '../notifications/notifications.service';
+import { parseBankSms } from '../transactions/transactions.service';
+import {
+  ApproveSmsAuditInput,
+  IngestSmsInput,
+  RejectSmsAuditInput,
+  SmsAuditQuery,
+  UpdateSmsAuditInput,
+} from './smsAudit.schema';
+
+const BUCKET_MS = 5 * 60 * 1000;
+
+export const computeSmsDedupeHash = (
+  userId: string,
+  sender: string,
+  rawMessage: string,
+  receivedAt: Date,
+): string => {
+  const normalizedSender = sender.trim().toUpperCase();
+  const normalizedRaw = rawMessage.trim().replace(/\s+/g, ' ');
+  const timeBucket = Math.floor(receivedAt.getTime() / BUCKET_MS);
+  return createHash('sha256')
+    .update(`${userId}|${normalizedSender}|${normalizedRaw}|${timeBucket}`)
+    .digest('hex');
+};
+
+const smsAuditInclude = {
+  category: true,
+  account: true,
+  postedTransaction: true,
+} satisfies Prisma.SmsAuditItemInclude;
+
+export const ingestSms = async (
+  userId: string,
+  data: IngestSmsInput,
+  metadata: RequestMetadata,
+) => {
+  if (data.accountId) {
+    const account = await prisma.account.findUnique({ where: { id: data.accountId } });
+    if (!account || account.userId !== userId) {
+      throw badRequest('Invalid account');
+    }
+  }
+
+  const receivedAt = data.receivedAt ? new Date(data.receivedAt) : new Date();
+  const parsed = await parseBankSms(userId, {
+    sender: data.sender,
+    rawMessage: data.rawMessage,
+    receivedAt,
+    accountId: data.accountId,
+  });
+
+  if (!parsed.isTransactional) {
+    return {
+      status: 'IGNORED' as const,
+      reason: parsed.reason,
+      item: null,
+    };
+  }
+
+  const dedupeHash = computeSmsDedupeHash(userId, data.sender, data.rawMessage, receivedAt);
+
+  const existing = await prisma.smsAuditItem.findUnique({
+    where: {
+      userId_dedupeHash: {
+        userId,
+        dedupeHash,
+      },
+    },
+    include: smsAuditInclude,
+  });
+
+  if (existing) {
+    return {
+      status: 'DUPLICATE' as const,
+      item: existing,
+    };
+  }
+
+  try {
+    const item = await prisma.$transaction(async (tx) => {
+      const created = await tx.smsAuditItem.create({
+        data: {
+          userId,
+          sender: data.sender.trim(),
+          rawMessage: data.rawMessage.trim(),
+          receivedAt,
+          dedupeHash,
+          deviceMessageId: data.deviceMessageId,
+          status: SmsAuditStatus.PENDING,
+          parseSource:
+            parsed.parseSource === 'GEMINI'
+              ? SmsParseSource.GEMINI
+              : SmsParseSource.ALGORITHM,
+          confidence: parsed.confidence,
+          title: parsed.title,
+          amount: parsed.amount,
+          type: parsed.type,
+          categoryId: parsed.categoryId || null,
+          accountId: parsed.accountId || null,
+          transactionDate: new Date(parsed.date),
+          merchant: parsed.merchant,
+          bankReference: parsed.bankReference,
+          currency: parsed.currency,
+          notes: parsed.bankReference ? `Ref: ${parsed.bankReference}` : undefined,
+        },
+        include: smsAuditInclude,
+      });
+
+      await createNotification(
+        {
+          userId,
+          type: NotificationType.SYSTEM,
+          title: 'New SMS transaction for review',
+          message: `${parsed.title} (${parsed.currency} ${parsed.amount.toFixed(2)}) detected from ${data.sender.trim()}`,
+          entityType: 'SmsAuditItem',
+          entityId: created.id,
+          metadata: {
+            sender: created.sender,
+            amount: parsed.amount,
+            type: parsed.type,
+            title: parsed.title,
+          },
+        },
+        tx,
+      );
+
+      await createAuditLog(
+        {
+          userId,
+          action: 'SMS_AUDIT_INGESTED',
+          entityType: 'SmsAuditItem',
+          entityId: created.id,
+          ...metadata,
+          metadata: {
+            sender: created.sender,
+            parseSource: created.parseSource,
+            amount: created.amount.toString(),
+          },
+        },
+        tx,
+      );
+
+      return created;
+    });
+
+    return {
+      status: 'QUEUED' as const,
+      item,
+    };
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      const duplicate = await prisma.smsAuditItem.findUnique({
+        where: {
+          userId_dedupeHash: {
+            userId,
+            dedupeHash,
+          },
+        },
+        include: smsAuditInclude,
+      });
+      if (duplicate) {
+        return {
+          status: 'DUPLICATE' as const,
+          item: duplicate,
+        };
+      }
+    }
+    throw error;
+  }
+};
+
+export const ingestSmsBatch = async (
+  userId: string,
+  items: IngestSmsInput[],
+  metadata: RequestMetadata,
+) => {
+  const seenHashes = new Set<string>();
+  const results: Array<{
+    index: number;
+    status: 'QUEUED' | 'DUPLICATE' | 'IGNORED' | 'ERROR';
+    item?: unknown;
+    reason?: string;
+  }> = [];
+
+  for (let index = 0; index < items.length; index++) {
+    const entry = items[index];
+    try {
+      const receivedAt = entry.receivedAt ? new Date(entry.receivedAt) : new Date();
+      const dedupeHash = computeSmsDedupeHash(
+        userId,
+        entry.sender,
+        entry.rawMessage,
+        receivedAt,
+      );
+
+      if (seenHashes.has(dedupeHash)) {
+        const existing = await prisma.smsAuditItem.findUnique({
+          where: { userId_dedupeHash: { userId, dedupeHash } },
+          include: smsAuditInclude,
+        });
+        results.push({
+          index,
+          status: 'DUPLICATE',
+          item: existing ?? undefined,
+        });
+        continue;
+      }
+
+      const outcome = await ingestSms(userId, entry, metadata);
+      if (outcome.status === 'QUEUED' || outcome.status === 'DUPLICATE') {
+        seenHashes.add(dedupeHash);
+        results.push({
+          index,
+          status: outcome.status,
+          item: outcome.item,
+        });
+      } else {
+        results.push({
+          index,
+          status: 'IGNORED',
+          reason: outcome.reason,
+        });
+      }
+    } catch (error) {
+      results.push({
+        index,
+        status: 'ERROR',
+        reason: error instanceof Error ? error.message : 'Failed to ingest SMS item',
+      });
+    }
+  }
+
+  return { results };
+};
+
+export const listSmsAuditItems = async (userId: string, query: SmsAuditQuery) => {
+  const where: Prisma.SmsAuditItemWhereInput = { userId };
+  if (query.status !== 'ALL') {
+    where.status = query.status as SmsAuditStatus;
+  }
+  if (query.search) {
+    const s = query.search.trim();
+    where.OR = [
+      { title: { contains: s, mode: 'insensitive' } },
+      { sender: { contains: s, mode: 'insensitive' } },
+      { merchant: { contains: s, mode: 'insensitive' } },
+      { rawMessage: { contains: s, mode: 'insensitive' } },
+      { bankReference: { contains: s, mode: 'insensitive' } },
+    ];
+  }
+
+  const skip = (query.page - 1) * query.limit;
+
+  const [data, total, grouped] = await Promise.all([
+    prisma.smsAuditItem.findMany({
+      where,
+      include: smsAuditInclude,
+      orderBy: { receivedAt: 'desc' },
+      skip,
+      take: query.limit,
+    }),
+    prisma.smsAuditItem.count({ where }),
+    prisma.smsAuditItem.groupBy({
+      by: ['status'],
+      where: { userId },
+      _count: { _all: true },
+    }),
+  ]);
+
+  const counts = {
+    pending: 0,
+    approved: 0,
+    edited: 0,
+    rejected: 0,
+  };
+
+  for (const row of grouped) {
+    if (row.status === SmsAuditStatus.PENDING) counts.pending = row._count._all;
+    else if (row.status === SmsAuditStatus.APPROVED) counts.approved = row._count._all;
+    else if (row.status === SmsAuditStatus.EDITED) counts.edited = row._count._all;
+    else if (row.status === SmsAuditStatus.REJECTED) counts.rejected = row._count._all;
+  }
+
+  return {
+    data,
+    meta: {
+      total,
+      page: query.page,
+      limit: query.limit,
+      totalPages: Math.ceil(total / query.limit),
+    },
+    counts,
+  };
+};
+
+export const getSmsAuditItem = async (userId: string, id: string) => {
+  const item = await prisma.smsAuditItem.findUnique({
+    where: { id },
+    include: smsAuditInclude,
+  });
+
+  if (!item || item.userId !== userId) {
+    throw notFound('SMS audit item not found');
+  }
+
+  return item;
+};
+
+export const updateSmsAuditItem = async (
+  userId: string,
+  id: string,
+  data: UpdateSmsAuditInput,
+  metadata: RequestMetadata,
+) => {
+  const existing = await getSmsAuditItem(userId, id);
+  if (existing.status !== SmsAuditStatus.PENDING) {
+    throw conflict(`Cannot edit SMS audit item with status ${existing.status}`);
+  }
+
+  if (data.categoryId) {
+    const category = await prisma.category.findUnique({ where: { id: data.categoryId } });
+    if (!category || category.userId !== userId) throw badRequest('Invalid category');
+  }
+
+  if (data.accountId) {
+    const account = await prisma.account.findUnique({ where: { id: data.accountId } });
+    if (!account || account.userId !== userId) throw badRequest('Invalid account');
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const updateData: Prisma.SmsAuditItemUpdateInput = {};
+    if (data.title !== undefined) updateData.title = data.title;
+    if (data.amount !== undefined) updateData.amount = data.amount;
+    if (data.type !== undefined) updateData.type = data.type;
+    if (data.notes !== undefined) updateData.notes = data.notes;
+    if (data.merchant !== undefined) updateData.merchant = data.merchant;
+    if (data.transactionDate !== undefined) {
+      updateData.transactionDate = new Date(data.transactionDate);
+    }
+    if (data.categoryId !== undefined) {
+      updateData.category =
+        data.categoryId === null ? { disconnect: true } : { connect: { id: data.categoryId } };
+    }
+    if (data.accountId !== undefined) {
+      updateData.account =
+        data.accountId === null ? { disconnect: true } : { connect: { id: data.accountId } };
+    }
+
+    const updated = await tx.smsAuditItem.update({
+      where: { id },
+      data: updateData,
+      include: smsAuditInclude,
+    });
+
+    await createAuditLog(
+      {
+        userId,
+        action: 'SMS_AUDIT_UPDATED',
+        entityType: 'SmsAuditItem',
+        entityId: updated.id,
+        ...metadata,
+        metadata: {
+          title: updated.title,
+          amount: updated.amount.toString(),
+          type: updated.type,
+        },
+      },
+      tx,
+    );
+
+    return updated;
+  });
+};
+
+export const approveSmsAuditItem = async (
+  userId: string,
+  id: string,
+  data: ApproveSmsAuditInput,
+  metadata: RequestMetadata,
+) => {
+  return prisma.$transaction(async (tx) => {
+    const item = await tx.smsAuditItem.findUnique({ where: { id } });
+    if (!item || item.userId !== userId) {
+      throw notFound('SMS audit item not found');
+    }
+
+    if (item.status !== SmsAuditStatus.PENDING) {
+      throw conflict(`SMS audit item has already been ${item.status.toLowerCase()}`);
+    }
+
+    const title = data.title ?? item.title;
+    const amount = data.amount ?? Number(item.amount);
+    const type = data.type ?? item.type;
+    const categoryId = data.categoryId ?? item.categoryId;
+    const accountId = data.accountId !== undefined ? data.accountId : item.accountId;
+    const transactionDate = data.transactionDate
+      ? new Date(data.transactionDate)
+      : item.transactionDate;
+    const notes = data.notes !== undefined ? data.notes : item.notes;
+
+    if (!categoryId) {
+      throw badRequest('categoryId is required to approve an SMS transaction');
+    }
+
+    const category = await tx.category.findUnique({ where: { id: categoryId } });
+    if (!category || category.userId !== userId) {
+      throw badRequest('Invalid category');
+    }
+
+    if (accountId) {
+      const account = await tx.account.findUnique({ where: { id: accountId } });
+      if (!account || account.userId !== userId) {
+        throw badRequest('Invalid account');
+      }
+    }
+
+    if (data.tagIds && data.tagIds.length > 0) {
+      const tags = await tx.tag.findMany({
+        where: { id: { in: data.tagIds }, userId },
+        select: { id: true },
+      });
+      if (tags.length !== new Set(data.tagIds).size) {
+        throw badRequest('Invalid tag');
+      }
+    }
+
+    const overridesSupplied =
+      (data.title !== undefined && data.title !== item.title) ||
+      (data.amount !== undefined && data.amount !== Number(item.amount)) ||
+      (data.type !== undefined && data.type !== item.type) ||
+      (data.categoryId !== undefined && data.categoryId !== item.categoryId) ||
+      (data.accountId !== undefined && data.accountId !== item.accountId) ||
+      (data.transactionDate !== undefined &&
+        new Date(data.transactionDate).getTime() !== item.transactionDate.getTime()) ||
+      (data.notes !== undefined && data.notes !== item.notes) ||
+      Boolean(data.tagIds && data.tagIds.length > 0);
+
+    const previouslyEdited = item.updatedAt.getTime() > item.createdAt.getTime();
+    const finalStatus =
+      overridesSupplied || previouslyEdited ? SmsAuditStatus.EDITED : SmsAuditStatus.APPROVED;
+    const reviewedAt = new Date();
+
+    const claim = await tx.smsAuditItem.updateMany({
+      where: {
+        id: item.id,
+        userId,
+        status: SmsAuditStatus.PENDING,
+      },
+      data: {
+        status: finalStatus,
+        reviewedAt,
+        title,
+        amount,
+        type,
+        categoryId,
+        accountId: accountId ?? null,
+        transactionDate,
+        notes,
+      },
+    });
+
+    if (claim.count === 0) {
+      throw conflict('SMS audit item has already been reviewed');
+    }
+
+    const txData: Prisma.TransactionCreateInput = {
+      user: { connect: { id: userId } },
+      category: { connect: { id: categoryId } },
+      title,
+      amount,
+      type,
+      date: transactionDate,
+      notes: notes || (item.bankReference ? `SMS Ref: ${item.bankReference}` : `From ${item.sender} SMS`),
+    };
+
+    if (accountId) {
+      txData.account = { connect: { id: accountId } };
+    }
+    if (data.tagIds && data.tagIds.length > 0) {
+      txData.tags = { connect: data.tagIds.map((tagId) => ({ id: tagId })) };
+    }
+
+    const transaction = await tx.transaction.create({
+      data: txData,
+      include: { category: true, account: true, tags: true },
+    });
+
+    if (accountId) {
+      const delta = type === 'INCOME' ? amount : -amount;
+      await tx.account.update({
+        where: { id: accountId },
+        data: { balance: { increment: delta } },
+      });
+    }
+
+    const updatedItem = await tx.smsAuditItem.update({
+      where: { id: item.id },
+      data: {
+        postedTransactionId: transaction.id,
+      },
+      include: smsAuditInclude,
+    });
+
+    await createAuditLog(
+      {
+        userId,
+        action: 'SMS_AUDIT_APPROVED',
+        entityType: 'SmsAuditItem',
+        entityId: updatedItem.id,
+        ...metadata,
+        metadata: {
+          status: finalStatus,
+          postedTransactionId: transaction.id,
+          amount: amount.toString(),
+          type,
+          accountId: accountId ?? null,
+        },
+      },
+      tx,
+    );
+
+    return {
+      item: updatedItem,
+      transaction,
+    };
+  });
+};
+
+export const rejectSmsAuditItem = async (
+  userId: string,
+  id: string,
+  data: RejectSmsAuditInput,
+  metadata: RequestMetadata,
+) => {
+  return prisma.$transaction(async (tx) => {
+    const item = await tx.smsAuditItem.findUnique({ where: { id } });
+    if (!item || item.userId !== userId) {
+      throw notFound('SMS audit item not found');
+    }
+
+    if (item.status !== SmsAuditStatus.PENDING) {
+      throw conflict(`SMS audit item has already been ${item.status.toLowerCase()}`);
+    }
+
+    const reviewedAt = new Date();
+    const claim = await tx.smsAuditItem.updateMany({
+      where: {
+        id: item.id,
+        userId,
+        status: SmsAuditStatus.PENDING,
+      },
+      data: {
+        status: SmsAuditStatus.REJECTED,
+        reviewedAt,
+        rejectionReason: data.reason,
+      },
+    });
+
+    if (claim.count === 0) {
+      throw conflict('SMS audit item has already been reviewed');
+    }
+
+    const updated = await tx.smsAuditItem.findUnique({
+      where: { id: item.id },
+      include: smsAuditInclude,
+    });
+
+    await createAuditLog(
+      {
+        userId,
+        action: 'SMS_AUDIT_REJECTED',
+        entityType: 'SmsAuditItem',
+        entityId: item.id,
+        ...metadata,
+        metadata: {
+          reason: data.reason ?? null,
+        },
+      },
+      tx,
+    );
+
+    return { item: updated! };
+  });
+};
+
+export const deleteSmsAuditItem = async (
+  userId: string,
+  id: string,
+  metadata: RequestMetadata,
+) => {
+  const existing = await getSmsAuditItem(userId, id);
+
+  await prisma.$transaction(async (tx) => {
+    await tx.smsAuditItem.delete({ where: { id } });
+
+    await createAuditLog(
+      {
+        userId,
+        action: 'SMS_AUDIT_DELETED',
+        entityType: 'SmsAuditItem',
+        entityId: existing.id,
+        ...metadata,
+        metadata: {
+          status: existing.status,
+          postedTransactionId: existing.postedTransactionId ?? null,
+        },
+      },
+      tx,
+    );
+  });
+};

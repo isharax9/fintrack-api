@@ -42,6 +42,10 @@ model User {
   auditLogs             AuditLog[]
   notifications         Notification[]
   tags                  Tag[]
+  loans                 Loan[]
+  loanPayments          LoanPayment[]
+  fixedDeposits         FixedDeposit[]
+  smsAuditItems         SmsAuditItem[]
 }
 
 model Account {
@@ -58,6 +62,9 @@ model Account {
   transfersFrom         Transfer[]             @relation("TransferFrom")
   transfersTo           Transfer[]             @relation("TransferTo")
   recurringTransactions RecurringTransaction[]
+  loans                 Loan[]
+  fixedDeposits         FixedDeposit[]
+  smsAuditItems         SmsAuditItem[]
 
   @@index([userId, type])
 }
@@ -100,6 +107,8 @@ model Transaction {
   category   Category        @relation(fields: [categoryId], references: [id])
   tags       Tag[]           @relation("TransactionToTag")
   recurringExecutions RecurringExecution[]
+  loanPayment  LoanPayment?
+  smsAuditItem SmsAuditItem?
   date       DateTime
   notes      String?
   createdAt  DateTime        @default(now())
@@ -134,6 +143,7 @@ model Category {
   budgetGoals  BudgetGoal[]
   recurringTxs RecurringTransaction[]
   recurringExecutions RecurringExecution[]
+  smsAuditItems SmsAuditItem[]
 
   @@unique([userId, name])
 }
@@ -336,4 +346,162 @@ enum RecurringExecutionTrigger {
   AUTO
   RUN_NOW
   SKIP
+}
+
+enum LoanType {
+  BORROWED
+  LENT
+}
+
+enum LoanInterestType {
+  REDUCING
+  FLAT
+}
+
+enum LoanStatus {
+  ACTIVE
+  PAID_OFF
+  OVERDUE
+  CANCELLED
+}
+
+model Loan {
+  id                  String           @id @default(cuid())
+  userId              String
+  user                User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accountId           String?
+  account             Account?         @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  name                String
+  counterparty        String
+  type                LoanType         @default(BORROWED)
+  principalAmount     Decimal          @db.Decimal(16, 2)
+  outstandingBalance  Decimal          @db.Decimal(16, 2)
+  interestRateAnnual  Decimal          @db.Decimal(6, 3)
+  interestType        LoanInterestType @default(REDUCING)
+  tenureMonths        Int
+  emiAmount           Decimal          @db.Decimal(16, 2)
+  startDate           DateTime
+  nextDueDate         DateTime?
+  status              LoanStatus       @default(ACTIVE)
+  notes               String?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+
+  payments            LoanPayment[]
+
+  @@index([userId, status])
+  @@index([userId, nextDueDate])
+}
+
+model LoanPayment {
+  id                 String       @id @default(cuid())
+  userId             String
+  user               User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  loanId             String
+  loan               Loan         @relation(fields: [loanId], references: [id], onDelete: Cascade)
+  transactionId      String?      @unique
+  transaction        Transaction? @relation(fields: [transactionId], references: [id], onDelete: SetNull)
+  amount             Decimal      @db.Decimal(16, 2)
+  principalPortion   Decimal      @db.Decimal(16, 2)
+  interestPortion    Decimal      @db.Decimal(16, 2)
+  paymentDate        DateTime     @default(now())
+  notes              String?
+  createdAt          DateTime     @default(now())
+
+  @@index([loanId, paymentDate])
+  @@index([userId, paymentDate])
+}
+
+enum FdCompoundingFrequency {
+  MONTHLY
+  QUARTERLY
+  HALF_YEARLY
+  YEARLY
+  MATURITY
+}
+
+enum FdStatus {
+  ACTIVE
+  MATURED
+  WITHDRAWN_EARLY
+  CLOSED
+}
+
+model FixedDeposit {
+  id                     String                 @id @default(cuid())
+  userId                 String
+  user                   User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accountId              String?
+  account                Account?               @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  institution            String
+  certificateNumber      String?
+  principalAmount        Decimal                @db.Decimal(16, 2)
+  interestRateAnnual     Decimal                @db.Decimal(6, 3)
+  compoundingFrequency   FdCompoundingFrequency @default(QUARTERLY)
+  tenureMonths           Int
+  startDate              DateTime
+  maturityDate           DateTime
+  expectedMaturityAmount Decimal                @db.Decimal(16, 2)
+  actualPayoutAmount     Decimal?               @db.Decimal(16, 2)
+  penaltyRate            Decimal?               @db.Decimal(6, 3)
+  autoRenew              Boolean                @default(false)
+  status                 FdStatus               @default(ACTIVE)
+  closedAt               DateTime?
+  notes                  String?
+  createdAt              DateTime               @default(now())
+  updatedAt              DateTime               @updatedAt
+
+  @@index([userId, status])
+  @@index([userId, maturityDate])
+}
+
+enum SmsAuditStatus {
+  PENDING
+  APPROVED
+  EDITED
+  REJECTED
+}
+
+enum SmsParseSource {
+  ALGORITHM
+  GEMINI
+  MANUAL
+}
+
+model SmsAuditItem {
+  id                  String          @id @default(cuid())
+  userId              String
+  user                User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sender              String
+  rawMessage          String
+  receivedAt          DateTime
+  dedupeHash          String
+  deviceMessageId     String?
+  status              SmsAuditStatus  @default(PENDING)
+  parseSource         SmsParseSource  @default(ALGORITHM)
+  confidence          Decimal         @db.Decimal(4, 2) @default(0)
+
+  title               String
+  amount              Decimal         @db.Decimal(16, 2)
+  type                TransactionType @default(EXPENSE)
+  categoryId          String?
+  category            Category?       @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  accountId           String?
+  account             Account?        @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  transactionDate     DateTime
+  notes               String?
+  merchant            String?
+  bankReference       String?
+  currency            String          @default("LKR")
+
+  postedTransactionId String?         @unique
+  postedTransaction   Transaction?    @relation(fields: [postedTransactionId], references: [id], onDelete: SetNull)
+  reviewedAt          DateTime?
+  rejectionReason     String?
+
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  @@unique([userId, dedupeHash])
+  @@index([userId, status, receivedAt])
 }

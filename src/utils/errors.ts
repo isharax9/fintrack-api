@@ -98,6 +98,30 @@ export const formatErrorResponse = (error: unknown, requestId?: string) => {
     };
   }
 
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    ((error as { code?: string }).code === 'FST_REQ_FILE_TOO_LARGE' ||
+      (error as { code?: string }).code === 'FST_ERR_CTP_BODY_TOO_LARGE' ||
+      (error as { statusCode?: number }).statusCode === 413)
+  ) {
+    const message =
+      typeof (error as { message?: unknown }).message === 'string' &&
+      (error as { message: string }).message.trim().length > 0
+        ? (error as { message: string }).message
+        : 'Request payload exceeds maximum allowed size';
+    return {
+      statusCode: 413,
+      body: {
+        error: {
+          code: 'PAYLOAD_TOO_LARGE',
+          message,
+        },
+        requestId,
+      },
+    };
+  }
+
   return {
     statusCode: 500,
     body: {

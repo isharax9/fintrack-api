@@ -6,7 +6,11 @@ import { createAuditLog } from '../audit/audit.service';
 import { RequestMetadata } from '../../utils/requestContext';
 import { badRequest, notFound } from '../../utils/errors';
 import { addDays } from 'date-fns';
-import { parseWithGemini } from '../../services/ai.service';
+import {
+  parseBankSmsWithGemini,
+  parseReceiptWithGemini,
+  parseWithGemini,
+} from '../../services/ai.service';
 
 
 export const buildTransactionWhere = async (userId: string, query: TransactionQuery) => {
@@ -833,5 +837,933 @@ export const executeAiCommand = async (userId: string, command: string, metadata
     transaction: created,
     parsed,
   };
+};
+
+// ─── Bill Receipt Scanning & Bank SMS Parsing ─────────────────────────────────
+
+export interface BillReceiptItem {
+  name: string;
+  quantity: number;
+  unitPrice?: number;
+  totalPrice: number;
+}
+
+export interface BillScanResult {
+  title: string;
+  merchant: string;
+  amount: number;
+  type: 'EXPENSE';
+  categoryId: string;
+  categoryName: string;
+  categoryColor: string;
+  categoryIcon: string;
+  accountId?: string;
+  accountName?: string;
+  date: string;
+  currency: string;
+  items: BillReceiptItem[];
+  subtotal?: number;
+  tax?: number;
+  discount?: number;
+  notes: string;
+  rawText: string;
+  source: 'gemini' | 'algorithm';
+  confidence: number;
+}
+
+const roundMoney = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+export const ALLOWED_RECEIPT_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+export const validateImageMagicBytes = (buffer: Buffer, mimeType: string): boolean => {
+  if (!ALLOWED_RECEIPT_MIME_TYPES.has(mimeType)) return false;
+  if (mimeType === 'image/jpeg') {
+    return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return (
+      buffer.length >= 8 &&
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47 &&
+      buffer[4] === 0x0d &&
+      buffer[5] === 0x0a &&
+      buffer[6] === 0x1a &&
+      buffer[7] === 0x0a
+    );
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buffer.length >= 12 &&
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+};
+
+export const formatReceiptNotes = (params: {
+  merchant: string;
+  items: BillReceiptItem[];
+  subtotal?: number;
+  tax?: number;
+  discount?: number;
+}): string => {
+  const parts: string[] = [];
+  if (params.items.length > 0) {
+    const itemSummaries = params.items
+      .slice(0, 12)
+      .map((item) => `${item.name} x${item.quantity} (${item.totalPrice.toFixed(2)})`);
+    const suffix = params.items.length > 12 ? ` (+${params.items.length - 12} more)` : '';
+    parts.push(`Items: ${itemSummaries.join(', ')}${suffix}`);
+  }
+  if (params.subtotal !== undefined && params.subtotal > 0) {
+    parts.push(`Subtotal: ${params.subtotal.toFixed(2)}`);
+  }
+  if (params.tax !== undefined && params.tax > 0) {
+    parts.push(`Tax: ${params.tax.toFixed(2)}`);
+  }
+  if (params.discount !== undefined && params.discount > 0) {
+    parts.push(`Discount: ${params.discount.toFixed(2)}`);
+  }
+  if (parts.length === 0) {
+    return `Receipt from ${params.merchant}`;
+  }
+  return parts.join(' | ');
+};
+
+const MONTH_MAP: Record<string, number> = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11,
+};
+
+const extractReceiptDate = (text: string): { date: string; matched: boolean } => {
+  const isoMatch = text.match(/\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b/);
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return {
+        date: new Date(Date.UTC(y, m - 1, d)).toISOString().split('T')[0],
+        matched: true,
+      };
+    }
+  }
+
+  const dmyMatch = text.match(/\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b/);
+  if (dmyMatch) {
+    const d = Number(dmyMatch[1]);
+    const m = Number(dmyMatch[2]);
+    const y = Number(dmyMatch[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return {
+        date: new Date(Date.UTC(y, m - 1, d)).toISOString().split('T')[0],
+        matched: true,
+      };
+    }
+  }
+
+  const monthNameMatch = text.match(/\b(\d{1,2})[-\s]([A-Za-z]{3,9})[-\s,]+(20\d{2})\b/);
+  if (monthNameMatch) {
+    const d = Number(monthNameMatch[1]);
+    const monKey = monthNameMatch[2].slice(0, 3).toLowerCase();
+    const y = Number(monthNameMatch[3]);
+    if (monKey in MONTH_MAP && d >= 1 && d <= 31) {
+      return {
+        date: new Date(Date.UTC(y, MONTH_MAP[monKey], d)).toISOString().split('T')[0],
+        matched: true,
+      };
+    }
+  }
+
+  return {
+    date: new Date().toISOString().split('T')[0],
+    matched: false,
+  };
+};
+
+const parseMoneyValue = (raw: string): number | undefined => {
+  const cleaned = raw.replace(/,/g, '').replace(/\/[=-]/g, '').trim();
+  const val = Number.parseFloat(cleaned);
+  return Number.isFinite(val) && val > 0 ? roundMoney(val) : undefined;
+};
+
+const resolveCategoryAndAccount = (params: {
+  categories: Array<{ id: string; name: string; color: string; icon: string }>;
+  accounts: Array<{ id: string; name: string; type: string }>;
+  type: 'INCOME' | 'EXPENSE';
+  categoryHint?: string;
+  textForMatch: string;
+  accountHint?: string;
+  explicitAccountId?: string;
+}) => {
+  const {
+    categories,
+    accounts,
+    type,
+    categoryHint,
+    textForMatch,
+    accountHint,
+    explicitAccountId,
+  } = params;
+
+  const lowerText = textForMatch.toLowerCase();
+  let matchedCategory: (typeof categories)[0] | undefined;
+  let categoryMatchedConfidently = false;
+
+  if (categoryHint) {
+    matchedCategory =
+      categories.find((c) => c.name.toLowerCase() === categoryHint.toLowerCase()) ||
+      categories.find(
+        (c) =>
+          c.name.toLowerCase().includes(categoryHint.toLowerCase()) ||
+          categoryHint.toLowerCase().includes(c.name.toLowerCase()),
+      );
+    if (matchedCategory) categoryMatchedConfidently = true;
+  }
+
+  if (!matchedCategory) {
+    const offlineGuess = parseWithOfflineAlgorithm(
+      `${type === 'INCOME' ? 'received' : 'spent'} 100 ${textForMatch}`,
+      categories,
+      accounts,
+    );
+    if (offlineGuess.categoryId && offlineGuess.confidence >= 0.7) {
+      matchedCategory = categories.find((c) => c.id === offlineGuess.categoryId);
+      if (matchedCategory) categoryMatchedConfidently = true;
+    }
+  }
+
+  if (!matchedCategory && categories.length > 0) {
+    matchedCategory =
+      type === 'INCOME'
+        ? categories.find((c) => /income|salary|allowance|gift/i.test(c.name)) || categories[0]
+        : categories.find((c) => !/income|salary|allowance|gift/i.test(c.name)) || categories[0];
+  }
+
+  let matchedAccount: (typeof accounts)[0] | undefined;
+  if (explicitAccountId) {
+    matchedAccount = accounts.find((a) => a.id === explicitAccountId);
+  }
+  if (!matchedAccount && accountHint) {
+    matchedAccount = accounts.find(
+      (a) =>
+        a.name.toLowerCase().includes(accountHint.toLowerCase()) ||
+        accountHint.toLowerCase().includes(a.name.toLowerCase()),
+    );
+  }
+  if (!matchedAccount) {
+    matchedAccount = accounts.find((a) => lowerText.includes(a.name.toLowerCase()));
+  }
+  if (!matchedAccount) {
+    if (/\bcash\b/i.test(textForMatch)) {
+      matchedAccount = accounts.find((a) => a.type === 'CASH');
+    } else if (/\b(visa|mastercard|card|credit|pos|debit)\b/i.test(textForMatch)) {
+      matchedAccount = accounts.find((a) => ['CREDIT', 'BANK'].includes(a.type));
+    }
+  }
+  if (!matchedAccount && accounts.length > 0) {
+    matchedAccount = accounts.find((a) => ['BANK', 'CASH', 'WALLET'].includes(a.type)) || accounts[0];
+  }
+
+  return { matchedCategory, matchedAccount, categoryMatchedConfidently };
+};
+
+export const parseReceiptTextOffline = (
+  rawText: string,
+  categories: Array<{ id: string; name: string; color: string; icon: string }>,
+  accounts: Array<{ id: string; name: string; type: string }>,
+  currency = 'LKR',
+  explicitAccountId?: string,
+): BillScanResult => {
+  const cleanText = rawText.trim();
+  const lines = cleanText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  const knownMerchants: Array<{ pattern: RegExp; name: string; categoryHint: string }> = [
+    { pattern: /\bkeells(?:\s+super)?\b|\bkeels\b/i, name: 'Keells Super', categoryHint: 'Food' },
+    { pattern: /\bcargills\s+food\s+city\b|\bfood\s+city\b|\bcargills\b/i, name: 'Cargills Food City', categoryHint: 'Food' },
+    { pattern: /\barpico\b/i, name: 'Arpico Supercentre', categoryHint: 'Food' },
+    { pattern: /\bspar\b/i, name: 'SPAR Supermarket', categoryHint: 'Food' },
+    { pattern: /\bglomark\b/i, name: 'Glomark', categoryHint: 'Food' },
+    { pattern: /\blaugfs\b|\blaughs\b/i, name: 'LAUGFS Super', categoryHint: 'Food' },
+    { pattern: /\bhealthguard\b|\bosu\s*sala\b|\bpharmacy\b/i, name: 'Pharmacy', categoryHint: 'Healthcare' },
+    { pattern: /\bpizza\s*hut\b|\bkfc\b|\bmcdonald/i, name: 'Restaurant', categoryHint: 'Food' },
+    { pattern: /\bsinger\b|\babans\b|\bdamro\b|\bodell\b/i, name: 'Retail Store', categoryHint: 'Shopping' },
+  ];
+
+  let merchant = '';
+  let merchantCategoryHint: string | undefined;
+  let merchantMatched = false;
+
+  for (const known of knownMerchants) {
+    if (known.pattern.test(cleanText)) {
+      merchant = known.name;
+      merchantCategoryHint = known.categoryHint;
+      merchantMatched = true;
+      break;
+    }
+  }
+
+  if (!merchant) {
+    const headerCandidate = lines.find(
+      (line) =>
+        /[a-zA-Z]{3,}/.test(line) &&
+        !/^(tax\s*invoice|invoice|receipt|cash\s*receipt|tel|phone|date|time|bill|welcome|thank\s*you|qty|item)/i.test(
+          line,
+        ) &&
+        !/^[-=*_]+$/.test(line),
+    );
+    if (headerCandidate) {
+      merchant = headerCandidate.replace(/\s{2,}.*$/, '').trim().slice(0, 60);
+      merchantMatched = true;
+    } else {
+      merchant = 'Receipt Expense';
+    }
+  }
+
+  const { date, matched: dateMatched } = extractReceiptDate(cleanText);
+
+  let subtotal: number | undefined;
+  let tax: number | undefined;
+  let discount: number | undefined;
+  let grandTotal: number | undefined;
+  let fallbackTotal: number | undefined;
+
+  const items: BillReceiptItem[] = [];
+
+  const summaryLineSkip =
+    /^(?:sub[\s-]*total|grand\s*total|net\s*total|amount\s*due|total\s*due|balance\s*due|total|tax|vat|gst|nbt|service\s*charge|discount|disc|savings|cash|change|card|visa|mastercard|paid|balance|tel|phone|fax|date|time|invoice|receipt|cashier|thank|welcome|qty|item)/i;
+
+  for (const line of lines) {
+    if (/^[-=*_\s]+$/.test(line)) continue;
+
+    if (/\b(?:sub[\s-]*total)\b/i.test(line)) {
+      const m = line.match(/([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*$/);
+      if (m) subtotal = parseMoneyValue(m[1]);
+      continue;
+    }
+
+    if (/\b(?:discount|total\s*savings|savings|disc)\b/i.test(line)) {
+      const m = line.match(/-?([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*$/);
+      if (m) discount = parseMoneyValue(m[1]);
+      continue;
+    }
+
+    if (
+      /\b(?:tax|vat|gst|nbt|service\s*charge)\b/i.test(line) &&
+      !/\b(?:tax\s*invoice|vat\s*(?:no|reg|#))\b/i.test(line)
+    ) {
+      const m = line.match(/([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*$/);
+      if (m) tax = parseMoneyValue(m[1]);
+      continue;
+    }
+
+    if (/\b(?:grand\s*total|net\s*total|amount\s*due|total\s*due|balance\s*due|net\s*amount|total\s*payable)\b/i.test(line)) {
+      const m = line.match(/([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*$/);
+      if (m) grandTotal = parseMoneyValue(m[1]);
+      continue;
+    }
+
+    if (
+      /^(?:total|net|bill\s*total)\b/i.test(line) &&
+      !/\b(?:items|qty|quantity|savings|discount)\b/i.test(line)
+    ) {
+      const m = line.match(/([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*$/);
+      if (m) fallbackTotal = parseMoneyValue(m[1]);
+      continue;
+    }
+
+    if (summaryLineSkip.test(line)) continue;
+
+    // Pattern 1: "Item Name   2 x 160.00   320.00" or "Item Name   2 * 160.00   320.00"
+    const qtyUnitTotalMatch = line.match(
+      /^(.+?)\s+(\d+(?:\.\d+)?)\s*[xX*]\s*([0-9,]+(?:\.[0-9]{1,2})?)\s+(?:(?:lkr|rs\.?|usd|\$)\s*)?([0-9,]+(?:\.[0-9]{1,2})?)\s*$/i,
+    );
+    if (qtyUnitTotalMatch) {
+      const name = qtyUnitTotalMatch[1].trim();
+      const quantity = Number.parseFloat(qtyUnitTotalMatch[2]);
+      const unitPrice = parseMoneyValue(qtyUnitTotalMatch[3]);
+      const totalPrice = parseMoneyValue(qtyUnitTotalMatch[4]);
+      if (name && quantity > 0 && totalPrice) {
+        items.push({ name, quantity, unitPrice, totalPrice });
+        continue;
+      }
+    }
+
+    // Pattern 2: "Item Name   x2   320.00" or "Item Name (x2)   320.00"
+    const xQtyTotalMatch = line.match(
+      /^(.+?)\s+\(?[xX](\d+(?:\.\d+)?)\)?\s+(?:(?:lkr|rs\.?|usd|\$)\s*)?([0-9,]+(?:\.[0-9]{1,2})?)\s*$/i,
+    );
+    if (xQtyTotalMatch) {
+      const name = xQtyTotalMatch[1].trim();
+      const quantity = Number.parseFloat(xQtyTotalMatch[2]);
+      const totalPrice = parseMoneyValue(xQtyTotalMatch[3]);
+      if (name && quantity > 0 && totalPrice) {
+        items.push({
+          name,
+          quantity,
+          unitPrice: roundMoney(totalPrice / quantity),
+          totalPrice,
+        });
+        continue;
+      }
+    }
+
+    // Pattern 3: "2 x Item Name   320.00"
+    const leadingQtyMatch = line.match(
+      /^(\d+(?:\.\d+)?)\s*[xX*]\s+(.+?)\s+(?:(?:lkr|rs\.?|usd|\$)\s*)?([0-9,]+(?:\.[0-9]{1,2})?)\s*$/i,
+    );
+    if (leadingQtyMatch) {
+      const quantity = Number.parseFloat(leadingQtyMatch[1]);
+      const name = leadingQtyMatch[2].trim();
+      const totalPrice = parseMoneyValue(leadingQtyMatch[3]);
+      if (name && quantity > 0 && totalPrice) {
+        items.push({
+          name,
+          quantity,
+          unitPrice: roundMoney(totalPrice / quantity),
+          totalPrice,
+        });
+        continue;
+      }
+    }
+
+    // Pattern 4: "Item Name    450.00" (require decimal or >= 2 whitespace separator so numbers in names don't falsely match)
+    const simpleItemMatch = line.match(
+      /^([A-Za-z][A-Za-z0-9\s\-./&()]+?)\s{2,}(?:(?:lkr|rs\.?|usd|\$)\s*)?([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2}|[0-9]+\.[0-9]{2})\s*$/i,
+    );
+    if (simpleItemMatch) {
+      const name = simpleItemMatch[1].trim();
+      const totalPrice = parseMoneyValue(simpleItemMatch[2]);
+      if (name && totalPrice && !summaryLineSkip.test(name)) {
+        items.push({ name, quantity: 1, unitPrice: totalPrice, totalPrice });
+        continue;
+      }
+    }
+
+    // Pattern 5: "Item Name 450.00" (single space before explicit decimal price)
+    const singleSpaceDecimalMatch = line.match(
+      /^([A-Za-z][A-Za-z0-9\s\-./&()]{2,}?)\s+(?:(?:lkr|rs\.?|usd|\$)\s*)?([0-9]{1,3}(?:,[0-9]{3})*\.[0-9]{2}|[0-9]+\.[0-9]{2})\s*$/i,
+    );
+    if (singleSpaceDecimalMatch) {
+      const name = singleSpaceDecimalMatch[1].trim();
+      const totalPrice = parseMoneyValue(singleSpaceDecimalMatch[2]);
+      if (name && totalPrice && !summaryLineSkip.test(name)) {
+        items.push({ name, quantity: 1, unitPrice: totalPrice, totalPrice });
+      }
+    }
+  }
+
+  const explicitTotal = grandTotal ?? fallbackTotal;
+  const itemsSum =
+    items.length > 0 ? roundMoney(items.reduce((acc, item) => acc + item.totalPrice, 0)) : 0;
+  const amount = explicitTotal ?? (itemsSum > 0 ? itemsSum : 0);
+
+  const { matchedCategory, matchedAccount } = resolveCategoryAndAccount({
+    categories,
+    accounts,
+    type: 'EXPENSE',
+    categoryHint: merchantCategoryHint,
+    textForMatch: `${merchant} ${cleanText}`,
+    explicitAccountId,
+  });
+
+  let confidence = 0;
+  if (merchantMatched) confidence += 0.25;
+  if (explicitTotal && explicitTotal > 0) confidence += 0.35;
+  else if (itemsSum > 0) confidence += 0.25;
+  if (items.length > 0) confidence += 0.2;
+  if (matchedCategory) confidence += 0.15;
+  if (dateMatched) confidence += 0.05;
+  confidence = Math.min(1, Math.round(confidence * 100) / 100);
+
+  return {
+    title: merchant,
+    merchant,
+    amount,
+    type: 'EXPENSE',
+    categoryId: matchedCategory?.id || '',
+    categoryName: matchedCategory?.name || 'General',
+    categoryColor: matchedCategory?.color || '#3b82f6',
+    categoryIcon: matchedCategory?.icon || 'receipt',
+    accountId: matchedAccount?.id,
+    accountName: matchedAccount?.name,
+    date,
+    currency,
+    items,
+    subtotal,
+    tax,
+    discount,
+    notes: formatReceiptNotes({ merchant, items, subtotal, tax, discount }),
+    rawText: cleanText,
+    source: 'algorithm',
+    confidence,
+  };
+};
+
+export const parseBillReceipt = async (
+  userId: string,
+  input: {
+    imageBuffer?: Buffer;
+    mimeType?: string;
+    rawText?: string;
+    accountId?: string;
+  },
+): Promise<BillScanResult> => {
+  if (input.accountId) {
+    const account = await prisma.account.findUnique({ where: { id: input.accountId } });
+    if (!account || account.userId !== userId) {
+      throw badRequest('Invalid account');
+    }
+  }
+
+  if (input.imageBuffer) {
+    if (input.imageBuffer.length === 0) {
+      throw badRequest('Receipt image is empty');
+    }
+    if (input.imageBuffer.length > 10 * 1024 * 1024) {
+      throw badRequest('Receipt image must be 10 MB or smaller');
+    }
+    if (!input.mimeType || !validateImageMagicBytes(input.imageBuffer, input.mimeType)) {
+      throw badRequest('Unsupported or invalid receipt image. Only valid JPEG, PNG, and WebP images are supported.');
+    }
+  }
+
+  const [categories, accounts, user] = await Promise.all([
+    prisma.category.findMany({ where: { userId } }),
+    prisma.account.findMany({ where: { userId } }),
+    prisma.user.findUnique({ where: { id: userId }, select: { currency: true } }),
+  ]);
+  const currency = user?.currency || 'LKR';
+
+  const cleanRawText = input.rawText?.trim();
+  const offline = cleanRawText
+    ? parseReceiptTextOffline(cleanRawText, categories, accounts, currency, input.accountId)
+    : null;
+
+  const shouldCallGemini = Boolean(input.imageBuffer) || Boolean(offline && offline.confidence < 0.85);
+
+  if (shouldCallGemini) {
+    const geminiResult = await parseReceiptWithGemini({
+      imageBase64: input.imageBuffer ? input.imageBuffer.toString('base64') : undefined,
+      mimeType: input.mimeType,
+      rawText: cleanRawText,
+      categories,
+      accounts,
+      currency,
+    });
+
+    if (geminiResult && geminiResult.total > 0) {
+      const { matchedCategory, matchedAccount } = resolveCategoryAndAccount({
+        categories,
+        accounts,
+        type: 'EXPENSE',
+        categoryHint: geminiResult.categoryName,
+        textForMatch: `${geminiResult.merchant} ${geminiResult.rawText || cleanRawText || ''}`,
+        accountHint: geminiResult.accountName,
+        explicitAccountId: input.accountId,
+      });
+
+      const items: BillReceiptItem[] = (geminiResult.items || []).map((item) => ({
+        name: item.name,
+        quantity: item.quantity > 0 ? item.quantity : 1,
+        unitPrice: item.unitPrice,
+        totalPrice: roundMoney(item.totalPrice),
+      }));
+
+      return {
+        title: geminiResult.merchant,
+        merchant: geminiResult.merchant,
+        amount: roundMoney(geminiResult.total),
+        type: 'EXPENSE',
+        categoryId: matchedCategory?.id || '',
+        categoryName: matchedCategory?.name || 'General',
+        categoryColor: matchedCategory?.color || '#3b82f6',
+        categoryIcon: matchedCategory?.icon || 'receipt',
+        accountId: matchedAccount?.id,
+        accountName: matchedAccount?.name,
+        date: geminiResult.date || new Date().toISOString().split('T')[0],
+        currency,
+        items,
+        subtotal: geminiResult.subtotal,
+        tax: geminiResult.tax,
+        discount: geminiResult.discount,
+        notes: formatReceiptNotes({
+          merchant: geminiResult.merchant,
+          items,
+          subtotal: geminiResult.subtotal,
+          tax: geminiResult.tax,
+          discount: geminiResult.discount,
+        }),
+        rawText: geminiResult.rawText || cleanRawText || geminiResult.merchant,
+        source: 'gemini',
+        confidence: geminiResult.confidence || 0.95,
+      };
+    }
+  }
+
+  if (offline && offline.amount > 0) {
+    return offline;
+  }
+
+  throw badRequest(
+    'Could not parse receipt details. Please upload a clearer receipt image or paste the receipt text.',
+  );
+};
+
+// ─── Bank / Transaction SMS Parsing ──────────────────────────────────────────
+
+export const isTransactionalSms = (
+  _sender: string,
+  rawMessage: string,
+): { isTransactional: boolean; reason?: string } => {
+  const msg = rawMessage.trim();
+  if (!msg) {
+    return { isTransactional: false, reason: 'Empty SMS message' };
+  }
+
+  const otpPattern =
+    /\b(otp|one[\s-]?time[\s-]?(?:password|passcode|pin)|verification\s+code|auth(?:entication)?\s+code|security\s+code|do\s+not\s+share|never\s+share\s+(?:this|your)\s+(?:code|otp|pin))\b/i;
+  if (otpPattern.test(msg)) {
+    return { isTransactional: false, reason: 'OTP or verification SMS' };
+  }
+
+  const debitCreditVerbPattern =
+    /\b(debited|debit|credited|credit|spent|spend|purchase|purchased|withdrawn|withdrawal|paid|charged|deposited|deposit|received|salary|refund|refunded|sent\s+to|transferred|inward|pos\s+txn|atm\s+wdl|\bdr\b|\bcr\b)\b/i;
+
+  const promoPattern =
+    /\b(offer|win|discount|cashback\s+promo|apply\s+now|pre-?approved|eligible|voucher|up\s+to\s+\d+%|enjoy\s+\d+%)\b/i;
+  if (promoPattern.test(msg) && !debitCreditVerbPattern.test(msg)) {
+    return { isTransactional: false, reason: 'Promotional or marketing SMS' };
+  }
+
+  const pureBalancePattern =
+    /\b(available\s+bal(?:ance)?|current\s+bal(?:ance)?|a\/c\s+bal(?:ance)?)\b/i;
+  if (pureBalancePattern.test(msg) && !debitCreditVerbPattern.test(msg)) {
+    return { isTransactional: false, reason: 'Balance inquiry SMS' };
+  }
+
+  const amountPattern =
+    /(?:lkr|rs\.?|usd|\$|€|£)\s*[0-9,]+(?:\.[0-9]{1,2})?|[0-9,]+(?:\.[0-9]{1,2})?\s*(?:\/=|\/-|lkr|rs\.?|usd)/i;
+
+  if (!debitCreditVerbPattern.test(msg) && !amountPattern.test(msg)) {
+    return { isTransactional: false, reason: 'No financial transaction detected' };
+  }
+
+  if (!debitCreditVerbPattern.test(msg)) {
+    return { isTransactional: false, reason: 'No debit or credit event detected' };
+  }
+
+  return { isTransactional: true };
+};
+
+export interface BankSmsParsedResult {
+  isTransactional: true;
+  title: string;
+  merchant?: string;
+  amount: number;
+  type: 'INCOME' | 'EXPENSE';
+  categoryId: string;
+  categoryName: string;
+  accountId?: string;
+  accountName?: string;
+  bankReference?: string;
+  date: string;
+  currency: string;
+  parseSource: 'ALGORITHM' | 'GEMINI';
+  confidence: number;
+}
+
+export const parseBankSmsOffline = (
+  sender: string,
+  rawMessage: string,
+  receivedAt: Date,
+  categories: Array<{ id: string; name: string; color: string; icon: string }>,
+  accounts: Array<{ id: string; name: string; type: string }>,
+  defaultCurrency = 'LKR',
+  explicitAccountId?: string,
+): BankSmsParsedResult => {
+  const msg = rawMessage.trim();
+
+  // Remove balance trailing section when extracting the transaction amount so we don't pick Avl Bal
+  const msgWithoutBalance = msg.replace(
+    /\b(?:avl|avail(?:able)?|curr(?:ent)?|new)?\s*bal(?:ance)?\s*[:\-]?\s*(?:lkr|rs\.?|usd|\$|€|£)?\s*[0-9,]+(?:\.[0-9]{1,2})?/gi,
+    '',
+  );
+
+  // Extract currency & amount
+  let currency = defaultCurrency;
+  let amount = 0;
+
+  const currAmtMatch = msgWithoutBalance.match(
+    /(?:^|[\s(])(LKR|Rs\.?|USD|EUR|GBP|\$|€|£)\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]{1,2}))?(?:\s*(?:\/=|\/-))?/i,
+  );
+  if (currAmtMatch) {
+    const rawCurr = currAmtMatch[1].toUpperCase();
+    if (rawCurr.startsWith('RS') || rawCurr === 'LKR') currency = 'LKR';
+    else if (rawCurr === 'USD' || rawCurr === '$') currency = 'USD';
+    else if (rawCurr === 'EUR' || rawCurr === '€') currency = 'EUR';
+    else if (rawCurr === 'GBP' || rawCurr === '£') currency = 'GBP';
+
+    const intPart = currAmtMatch[2].replace(/,/g, '');
+    const decPart = currAmtMatch[3] ? `.${currAmtMatch[3]}` : '';
+    amount = roundMoney(Number.parseFloat(`${intPart}${decPart}`));
+  } else {
+    const trailingMatch = msgWithoutBalance.match(
+      /([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]{1,2}))?\s*(?:\/=|\/-|LKR|Rs\.?|USD)/i,
+    );
+    if (trailingMatch) {
+      const intPart = trailingMatch[1].replace(/,/g, '');
+      const decPart = trailingMatch[2] ? `.${trailingMatch[2]}` : '';
+      amount = roundMoney(Number.parseFloat(`${intPart}${decPart}`));
+    }
+  }
+
+  // Determine INCOME vs EXPENSE
+  const incomePattern =
+    /\b(credited|credit\s+of|received|deposited|salary|refund|refunded|inward|cashback|transfer(?:red)?\s+from)\b|\bCR\b/i;
+  const expensePattern =
+    /\b(debited|debit\s+of|spent|purchase|purchased|pos|atm|withdrawn|withdrawal|paid|charged|sent\s+to|payment\s+to)\b|\bDR\b/i;
+
+  let type: 'INCOME' | 'EXPENSE' = 'EXPENSE';
+  let typeConfidence = 0;
+  if (incomePattern.test(msg) && !/\bdebited|spent|purchase|withdrawn\b/i.test(msg)) {
+    type = 'INCOME';
+    typeConfidence = 0.25;
+  } else if (expensePattern.test(msg)) {
+    type = 'EXPENSE';
+    typeConfidence = 0.25;
+  } else {
+    typeConfidence = 0.1;
+  }
+
+  // Extract bankReference
+  let bankReference: string | undefined;
+  const refMatch = msg.match(
+    /\b(?:ref(?:\s*(?:no|#|:))?|auth(?:\s*(?:code|:))?|trace(?:\s*(?:no|:))?|txn(?:\s*(?:id|#|:))?)\s*[:#-]?\s*([A-Z0-9-]{4,24})\b/i,
+  );
+  if (refMatch) {
+    bankReference = refMatch[1];
+  }
+
+  // Extract merchant / counterparty
+  let merchant = '';
+  const merchantMatch = msg.match(
+    /\b(?:at|to|from|for|merchant|pos)\s+([A-Za-z0-9][A-Za-z0-9\s&'.,\-/]{1,45}?)(?=\s+(?:on\s+\d|using\s+card|via\s+|with\s+card|avl\s+bal|avail|bal|ref|auth|trace|a\/c|card\s*\*|\*{2,}|\d{2}[/-]\d{2})|\.(?:\s|$)|;|$)/i,
+  );
+  if (merchantMatch && merchantMatch[1]) {
+    const candidate = merchantMatch[1]
+      .replace(/\*{2,}\d+/g, '')
+      .replace(/\b(?:a\/c|xx+\d+)\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (
+      candidate.length >= 2 &&
+      !/^(?:your|a\/c|account|card|lkr|rs|usd|\d+)$/i.test(candidate)
+    ) {
+      merchant = candidate;
+    }
+  }
+
+  if (!merchant && /\bATM\b/i.test(msg)) {
+    merchant = 'ATM Withdrawal';
+  }
+
+  const title = merchant
+    ? merchant
+        .split(' ')
+        .map((w) => (w.length <= 3 && w === w.toUpperCase() ? w : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()))
+        .join(' ')
+    : type === 'INCOME'
+      ? `${sender.trim()} Credit`
+      : `${sender.trim()} Debit`;
+
+  // Match account from sender + message
+  const combinedBankHint = `${sender} ${msg}`;
+  let matchedAccount: (typeof accounts)[0] | undefined;
+  let accountMatchedConfidently = false;
+  if (explicitAccountId) {
+    matchedAccount = accounts.find((a) => a.id === explicitAccountId);
+    if (matchedAccount) accountMatchedConfidently = true;
+  }
+  if (!matchedAccount) {
+    matchedAccount = accounts.find((a) =>
+      combinedBankHint.toLowerCase().includes(a.name.toLowerCase()),
+    );
+    if (matchedAccount) accountMatchedConfidently = true;
+  }
+  if (!matchedAccount) {
+    const bankAliasPatterns: Array<{ pattern: RegExp; accountMatch: RegExp }> = [
+      { pattern: /\b(combank|commercial\s*bank)\b/i, accountMatch: /combank|commercial|bank/i },
+      { pattern: /\b(hnb|hatton)\b/i, accountMatch: /hnb|hatton|bank/i },
+      { pattern: /\b(sampath)\b/i, accountMatch: /sampath|bank/i },
+      { pattern: /\b(seylan)\b/i, accountMatch: /seylan|bank/i },
+      { pattern: /\b(ndb)\b/i, accountMatch: /ndb|bank/i },
+      { pattern: /\b(ntb|nations\s*trust)\b/i, accountMatch: /ntb|nations|bank/i },
+      { pattern: /\b(boc|bank\s*of\s*ceylon)\b/i, accountMatch: /boc|ceylon|bank/i },
+      { pattern: /\b(peoples\s*bank)\b/i, accountMatch: /peoples|bank/i },
+      { pattern: /\b(frimi|genie|ez\s*cash|mcash)\b/i, accountMatch: /frimi|genie|wallet/i },
+      { pattern: /\b(credit\s*card|visa|mastercard|card)\b/i, accountMatch: /card|credit/i },
+    ];
+    for (const alias of bankAliasPatterns) {
+      if (alias.pattern.test(combinedBankHint)) {
+        matchedAccount = accounts.find((a) => alias.accountMatch.test(a.name));
+        if (matchedAccount) {
+          accountMatchedConfidently = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!matchedAccount) {
+    if (/\b(credit\s*card|card\s*\*)/i.test(msg)) {
+      matchedAccount = accounts.find((a) => a.type === 'CREDIT' || a.type === 'BANK');
+    } else if (/\b(frimi|genie|wallet)\b/i.test(combinedBankHint)) {
+      matchedAccount = accounts.find((a) => a.type === 'WALLET');
+    } else {
+      matchedAccount = accounts.find((a) => a.type === 'BANK') || accounts[0];
+    }
+  }
+
+  // Match category
+  const { matchedCategory, categoryMatchedConfidently } = resolveCategoryAndAccount({
+    categories,
+    accounts,
+    type,
+    textForMatch: `${title} ${merchant} ${msg}`,
+  });
+
+  const dateObj = extractReceiptDate(msg);
+  const dateStr = dateObj.matched ? dateObj.date : receivedAt.toISOString().split('T')[0];
+
+  let confidence = 0;
+  if (amount > 0) confidence += 0.35;
+  confidence += typeConfidence;
+  if (merchant) confidence += 0.15;
+  if (categoryMatchedConfidently) confidence += 0.15;
+  if (accountMatchedConfidently) confidence += 0.05;
+  if (bankReference) confidence += 0.05;
+  confidence = Math.min(1, Math.round(confidence * 100) / 100);
+
+  return {
+    isTransactional: true,
+    title,
+    merchant: merchant || undefined,
+    amount,
+    type,
+    categoryId: matchedCategory?.id || '',
+    categoryName: matchedCategory?.name || 'General',
+    accountId: matchedAccount?.id,
+    accountName: matchedAccount?.name,
+    bankReference,
+    date: dateStr,
+    currency,
+    parseSource: 'ALGORITHM',
+    confidence,
+  };
+};
+
+export const parseBankSms = async (
+  userId: string,
+  params: {
+    sender: string;
+    rawMessage: string;
+    receivedAt?: Date;
+    accountId?: string;
+  },
+): Promise<
+  | { isTransactional: false; reason: string }
+  | BankSmsParsedResult
+> => {
+  const filter = isTransactionalSms(params.sender, params.rawMessage);
+  if (!filter.isTransactional) {
+    return { isTransactional: false, reason: filter.reason || 'Non-transactional SMS' };
+  }
+
+  const receivedAt = params.receivedAt ?? new Date();
+  const [categories, accounts, user] = await Promise.all([
+    prisma.category.findMany({ where: { userId } }),
+    prisma.account.findMany({ where: { userId } }),
+    prisma.user.findUnique({ where: { id: userId }, select: { currency: true } }),
+  ]);
+  const currency = user?.currency || 'LKR';
+
+  const offline = parseBankSmsOffline(
+    params.sender,
+    params.rawMessage,
+    receivedAt,
+    categories,
+    accounts,
+    currency,
+    params.accountId,
+  );
+
+  if (offline.amount > 0 && offline.confidence >= 0.85) {
+    return offline;
+  }
+
+  const geminiResult = await parseBankSmsWithGemini({
+    sender: params.sender,
+    rawMessage: params.rawMessage,
+    receivedAt: receivedAt.toISOString(),
+    categories,
+    accounts,
+    currency,
+  });
+
+  if (geminiResult) {
+    if (!geminiResult.isTransactional) {
+      return { isTransactional: false, reason: 'Non-transactional SMS' };
+    }
+    if (geminiResult.amount > 0) {
+      const { matchedCategory, matchedAccount } = resolveCategoryAndAccount({
+        categories,
+        accounts,
+        type: geminiResult.type,
+        categoryHint: geminiResult.categoryName,
+        textForMatch: `${geminiResult.title} ${geminiResult.merchant || ''} ${params.rawMessage}`,
+        accountHint: geminiResult.accountName,
+        explicitAccountId: params.accountId,
+      });
+
+      return {
+        isTransactional: true,
+        title: geminiResult.title,
+        merchant: geminiResult.merchant,
+        amount: roundMoney(geminiResult.amount),
+        type: geminiResult.type,
+        categoryId: matchedCategory?.id || '',
+        categoryName: matchedCategory?.name || 'General',
+        accountId: matchedAccount?.id,
+        accountName: matchedAccount?.name,
+        bankReference: geminiResult.bankReference || offline.bankReference,
+        date: geminiResult.date || offline.date,
+        currency: geminiResult.currency || currency,
+        parseSource: 'GEMINI',
+        confidence: geminiResult.confidence || 0.92,
+      };
+    }
+  }
+
+  if (offline.amount > 0) {
+    return offline;
+  }
+
+  return { isTransactional: false, reason: 'Could not extract transaction amount from SMS' };
 };
 

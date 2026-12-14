@@ -1,6 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import {
   bearerAuth,
+  billScanResponse,
   createTransactionBody,
   errorResponse,
   idParam,
@@ -43,6 +44,17 @@ export default async function transactionsRoutes(fastify: FastifyInstance) {
       response: { 400: errorResponse, 401: errorResponse },
     },
     handler: transactionsController.aiCommand,
+  });
+
+  fastify.post('/scan-bill', {
+    bodyLimit: 10 * 1024 * 1024,
+    schema: {
+      tags: ['Transactions'],
+      summary: 'Scan a grocery/shop bill image or receipt text into structured transaction fields',
+      security: bearerAuth,
+      response: { 200: billScanResponse, 400: errorResponse, 401: errorResponse },
+    },
+    handler: transactionsController.scanBill,
   });
 
   fastify.get('/', {

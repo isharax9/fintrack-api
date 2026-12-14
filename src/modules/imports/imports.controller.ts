@@ -16,6 +16,9 @@ export const importTransactions = async (request: FastifyRequest, reply: Fastify
 
   const buffer = await file.toBuffer();
   if (buffer.length === 0) throw badRequest('CSV file is empty');
+  if (buffer.length > 1024 * 1024) {
+    throw badRequest('CSV file must be 1 MB or smaller');
+  }
 
   const result = await importsService.importTransactionsCsv(
     userId,

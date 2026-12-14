@@ -148,4 +148,70 @@ describe('imports service', () => {
       }),
     });
   });
+
+  it('rejects CSV uploads larger than 1 MB in imports controller', async () => {
+    const { importTransactions } = await import('./imports.controller');
+    const oversized = Buffer.alloc(1024 * 1024 + 1, 'a');
+    const fakeRequest = {
+      user: { userId: 'user_1' },
+      query: { dryRun: 'true' },
+      id: 'req_big_csv',
+      ip: '127.0.0.1',
+      headers: {},
+      file: async () => ({
+        mimetype: 'text/csv',
+        toBuffer: async () => oversized,
+      }),
+    } as any;
+    const fakeReply = {
+      code: vi.fn().mockReturnThis(),
+      send: vi.fn(),
+    } as any;
+
+    await expect(importTransactions(fakeRequest, fakeReply)).rejects.toMatchObject({
+      statusCode: 400,
+      message: 'CSV file must be 1 MB or smaller',
+    });
+  });
+
+  it('rejects >1 MB CSV multipart upload through Fastify /api/imports/transactions route with 400', async () => {
+    const Fastify = (await import('fastify')).default;
+    const multipart = (await import('@fastify/multipart')).default;
+    const { authenticate } = await import('../../middleware/authenticate');
+    const { errorHandler } = await import('../../utils/errors');
+    const jwt = await import('../../utils/jwt');
+    vi.spyOn(jwt, 'verifyAccessToken').mockReturnValue({ userId: 'user_1', sessionId: 'sess_1' } as any);
+
+    const importsRoutes = (await import('./imports.routes')).default;
+    const app = Fastify({ logger: false });
+    app.setErrorHandler(errorHandler);
+    app.decorate('authenticate', authenticate);
+    await app.register(multipart, { limits: { files: 1, fileSize: 10 * 1024 * 1024 } });
+    await app.register(importsRoutes, { prefix: '/api/imports' });
+    await app.ready();
+
+    const boundary = '----fintrackcsvlimit';
+    const bigCsv = 'date,title,amount,type,account,category\n' + '2026-06-01,Test,10.00,EXPENSE,Checking,Food\n'.repeat(25000);
+    expect(Buffer.byteLength(bigCsv)).toBeGreaterThan(1024 * 1024);
+
+    const payload = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="oversized.csv"\r\nContent-Type: text/csv\r\n\r\n`),
+      Buffer.from(bigCsv),
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/imports/transactions?dryRun=true',
+      headers: {
+        authorization: 'Bearer valid_token',
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      payload,
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.message).toBe('CSV file must be 1 MB or smaller');
+    await app.close();
+  });
 });

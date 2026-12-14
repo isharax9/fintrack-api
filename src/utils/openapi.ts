@@ -9,6 +9,12 @@ const dateOrDateTime = {
     { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}' },
   ],
 };
+const nullableDateOrDateTime = {
+  anyOf: [
+    ...dateOrDateTime.anyOf,
+    { type: 'null' },
+  ],
+};
 const money = { type: 'number' };
 const nullableString = { type: 'string', nullable: true };
 
@@ -741,4 +747,615 @@ export const trendResponse = {
     expense: money,
   },
   required: ['month', 'income', 'expense'],
+};
+
+// ─── Bill Scan ────────────────────────────────────────────────────────────────
+
+export const billReceiptItemResponse = {
+  type: 'object',
+  properties: {
+    name: { type: 'string' },
+    quantity: { type: 'number' },
+    unitPrice: { type: 'number', nullable: true },
+    totalPrice: money,
+  },
+  required: ['name', 'quantity', 'totalPrice'],
+};
+
+export const billScanResponse = {
+  type: 'object',
+  properties: {
+    title: { type: 'string' },
+    merchant: { type: 'string' },
+    amount: money,
+    type: { type: 'string', enum: ['EXPENSE'] },
+    categoryId: { type: 'string' },
+    categoryName: { type: 'string' },
+    categoryColor: { type: 'string' },
+    categoryIcon: { type: 'string' },
+    accountId: nullableString,
+    accountName: nullableString,
+    date: { type: 'string' },
+    currency: { type: 'string' },
+    items: { type: 'array', items: billReceiptItemResponse },
+    subtotal: { type: 'number', nullable: true },
+    tax: { type: 'number', nullable: true },
+    discount: { type: 'number', nullable: true },
+    notes: { type: 'string' },
+    rawText: { type: 'string' },
+    source: { type: 'string', enum: ['gemini', 'algorithm'] },
+    confidence: { type: 'number' },
+  },
+  required: [
+    'title',
+    'merchant',
+    'amount',
+    'type',
+    'categoryId',
+    'categoryName',
+    'categoryColor',
+    'categoryIcon',
+    'date',
+    'currency',
+    'items',
+    'notes',
+    'rawText',
+    'source',
+    'confidence',
+  ],
+};
+
+// ─── Loans ────────────────────────────────────────────────────────────────────
+
+export const loanPaymentResponse = {
+  type: 'object',
+  properties: {
+    id,
+    userId: id,
+    loanId: id,
+    transactionId: { ...id, nullable: true },
+    amount: money,
+    principalPortion: money,
+    interestPortion: money,
+    paymentDate: dateTime,
+    notes: nullableString,
+    createdAt: dateTime,
+  },
+  required: [
+    'id',
+    'userId',
+    'loanId',
+    'amount',
+    'principalPortion',
+    'interestPortion',
+    'paymentDate',
+    'createdAt',
+  ],
+};
+
+export const loanResponse = {
+  type: 'object',
+  properties: {
+    id,
+    userId: id,
+    accountId: { ...id, nullable: true },
+    name: { type: 'string' },
+    counterparty: { type: 'string' },
+    type: { type: 'string', enum: ['BORROWED', 'LENT'] },
+    principalAmount: money,
+    outstandingBalance: money,
+    interestRateAnnual: { type: 'number' },
+    interestType: { type: 'string', enum: ['REDUCING', 'FLAT'] },
+    tenureMonths: { type: 'integer' },
+    emiAmount: money,
+    startDate: dateTime,
+    nextDueDate: { ...dateTime, nullable: true },
+    status: { type: 'string', enum: ['ACTIVE', 'PAID_OFF', 'OVERDUE', 'CANCELLED'] },
+    notes: nullableString,
+    createdAt: dateTime,
+    updatedAt: dateTime,
+    account: { ...accountResponse, nullable: true },
+    payments: { type: 'array', items: loanPaymentResponse },
+    _count: {
+      type: 'object',
+      properties: {
+        payments: { type: 'integer' },
+      },
+    },
+  },
+  required: [
+    'id',
+    'userId',
+    'name',
+    'counterparty',
+    'type',
+    'principalAmount',
+    'outstandingBalance',
+    'interestRateAnnual',
+    'interestType',
+    'tenureMonths',
+    'emiAmount',
+    'startDate',
+    'status',
+    'createdAt',
+    'updatedAt',
+  ],
+};
+
+export const loanListResponse = {
+  type: 'object',
+  properties: {
+    data: { type: 'array', items: loanResponse },
+    meta: paginationMeta,
+    summary: {
+      type: 'object',
+      properties: {
+        totalBorrowedOutstanding: money,
+        totalLentOutstanding: money,
+        activeCount: { type: 'integer' },
+        nextDuePayment: {
+          type: 'object',
+          nullable: true,
+          properties: {
+            loanId: id,
+            name: { type: 'string' },
+            counterparty: { type: 'string' },
+            type: { type: 'string', enum: ['BORROWED', 'LENT'] },
+            emiAmount: money,
+            nextDueDate: dateTime,
+          },
+          required: ['loanId', 'name', 'counterparty', 'type', 'emiAmount', 'nextDueDate'],
+        },
+      },
+      required: ['totalBorrowedOutstanding', 'totalLentOutstanding', 'activeCount', 'nextDuePayment'],
+    },
+  },
+  required: ['data', 'meta', 'summary'],
+};
+
+export const loanScheduleResponse = {
+  type: 'object',
+  properties: {
+    loanId: id,
+    emiAmount: money,
+    interestType: { type: 'string', enum: ['REDUCING', 'FLAT'] },
+    schedule: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          installmentNumber: { type: 'integer' },
+          dueDate: dateTime,
+          emiAmount: money,
+          principalComponent: money,
+          interestComponent: money,
+          remainingBalance: money,
+          isPaid: { type: 'boolean' },
+        },
+        required: [
+          'installmentNumber',
+          'dueDate',
+          'emiAmount',
+          'principalComponent',
+          'interestComponent',
+          'remainingBalance',
+          'isPaid',
+        ],
+      },
+    },
+  },
+  required: ['loanId', 'emiAmount', 'interestType', 'schedule'],
+};
+
+export const loanPaymentResultResponse = {
+  type: 'object',
+  properties: {
+    loan: loanResponse,
+    payment: loanPaymentResponse,
+    transaction: { ...transactionResponse, nullable: true },
+  },
+  required: ['loan', 'payment', 'transaction'],
+};
+
+export const createLoanBody = {
+  type: 'object',
+  properties: {
+    name: { type: 'string', minLength: 1, maxLength: 120 },
+    counterparty: { type: 'string', minLength: 1, maxLength: 120 },
+    type: { type: 'string', enum: ['BORROWED', 'LENT'], default: 'BORROWED' },
+    principalAmount: { type: 'number', exclusiveMinimum: 0 },
+    interestRateAnnual: { type: 'number', minimum: 0, maximum: 200 },
+    interestType: { type: 'string', enum: ['REDUCING', 'FLAT'], default: 'REDUCING' },
+    tenureMonths: { type: 'integer', minimum: 1, maximum: 600 },
+    startDate: dateOrDateTime,
+    nextDueDate: dateOrDateTime,
+    accountId: id,
+    categoryId: id,
+    recordDisbursement: { type: 'boolean', default: false },
+    notes: { type: 'string', maxLength: 500 },
+  },
+  required: ['name', 'counterparty', 'principalAmount', 'interestRateAnnual', 'tenureMonths', 'startDate'],
+};
+
+export const updateLoanBody = {
+  type: 'object',
+  properties: {
+    name: { type: 'string', minLength: 1, maxLength: 120 },
+    counterparty: { type: 'string', minLength: 1, maxLength: 120 },
+    nextDueDate: nullableDateOrDateTime,
+    notes: { type: 'string', maxLength: 500, nullable: true },
+    status: { type: 'string', enum: ['ACTIVE', 'PAID_OFF', 'OVERDUE', 'CANCELLED'] },
+    accountId: { ...id, nullable: true },
+  },
+};
+
+export const recordLoanPaymentBody = {
+  type: 'object',
+  properties: {
+    amount: { type: 'number', exclusiveMinimum: 0 },
+    paymentDate: dateOrDateTime,
+    postTransaction: { type: 'boolean', default: false },
+    accountId: id,
+    categoryId: id,
+    notes: { type: 'string', maxLength: 500 },
+  },
+  required: ['amount'],
+};
+
+export const loanQuery = {
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: ['ACTIVE', 'PAID_OFF', 'OVERDUE', 'CANCELLED'] },
+    type: { type: 'string', enum: ['BORROWED', 'LENT'] },
+    ...paginationQuery,
+    limit: { type: 'integer', minimum: 1, maximum: 100, default: 25 },
+  },
+};
+
+// ─── Fixed Deposits ───────────────────────────────────────────────────────────
+
+export const fixedDepositResponse = {
+  type: 'object',
+  properties: {
+    id,
+    userId: id,
+    accountId: { ...id, nullable: true },
+    institution: { type: 'string' },
+    certificateNumber: nullableString,
+    principalAmount: money,
+    interestRateAnnual: { type: 'number' },
+    compoundingFrequency: {
+      type: 'string',
+      enum: ['MONTHLY', 'QUARTERLY', 'HALF_YEARLY', 'YEARLY', 'MATURITY'],
+    },
+    tenureMonths: { type: 'integer' },
+    startDate: dateTime,
+    maturityDate: dateTime,
+    expectedMaturityAmount: money,
+    actualPayoutAmount: { type: 'number', nullable: true },
+    penaltyRate: { type: 'number', nullable: true },
+    autoRenew: { type: 'boolean' },
+    status: { type: 'string', enum: ['ACTIVE', 'MATURED', 'WITHDRAWN_EARLY', 'CLOSED'] },
+    closedAt: { ...dateTime, nullable: true },
+    notes: nullableString,
+    createdAt: dateTime,
+    updatedAt: dateTime,
+    account: { ...accountResponse, nullable: true },
+    daysRemaining: { type: 'integer' },
+    elapsedDays: { type: 'integer' },
+    accruedValueToday: money,
+    accruedInterestToday: money,
+  },
+  required: [
+    'id',
+    'userId',
+    'institution',
+    'principalAmount',
+    'interestRateAnnual',
+    'compoundingFrequency',
+    'tenureMonths',
+    'startDate',
+    'maturityDate',
+    'expectedMaturityAmount',
+    'autoRenew',
+    'status',
+    'createdAt',
+    'updatedAt',
+    'daysRemaining',
+    'elapsedDays',
+    'accruedValueToday',
+    'accruedInterestToday',
+  ],
+};
+
+export const fixedDepositListResponse = {
+  type: 'object',
+  properties: {
+    data: { type: 'array', items: fixedDepositResponse },
+    meta: paginationMeta,
+    summary: {
+      type: 'object',
+      properties: {
+        totalPrincipalActive: money,
+        totalExpectedMaturityActive: money,
+        totalAccruedValue: money,
+        activeCount: { type: 'integer' },
+        maturingSoonCount: { type: 'integer' },
+      },
+      required: [
+        'totalPrincipalActive',
+        'totalExpectedMaturityActive',
+        'totalAccruedValue',
+        'activeCount',
+        'maturingSoonCount',
+      ],
+    },
+  },
+  required: ['data', 'meta', 'summary'],
+};
+
+export const fixedDepositWithdrawResultResponse = {
+  type: 'object',
+  properties: {
+    fixedDeposit: fixedDepositResponse,
+    transaction: { ...transactionResponse, nullable: true },
+  },
+  required: ['fixedDeposit', 'transaction'],
+};
+
+export const createFixedDepositBody = {
+  type: 'object',
+  properties: {
+    institution: { type: 'string', minLength: 1, maxLength: 120 },
+    certificateNumber: { type: 'string', maxLength: 80 },
+    principalAmount: { type: 'number', exclusiveMinimum: 0 },
+    interestRateAnnual: { type: 'number', minimum: 0, maximum: 100 },
+    compoundingFrequency: {
+      type: 'string',
+      enum: ['MONTHLY', 'QUARTERLY', 'HALF_YEARLY', 'YEARLY', 'MATURITY'],
+      default: 'QUARTERLY',
+    },
+    tenureMonths: { type: 'integer', minimum: 1, maximum: 600 },
+    startDate: dateOrDateTime,
+    accountId: id,
+    categoryId: id,
+    deductFromAccount: { type: 'boolean', default: false },
+    penaltyRate: { type: 'number', minimum: 0, maximum: 50 },
+    autoRenew: { type: 'boolean', default: false },
+    notes: { type: 'string', maxLength: 500 },
+  },
+  required: ['institution', 'principalAmount', 'interestRateAnnual', 'tenureMonths', 'startDate'],
+};
+
+export const updateFixedDepositBody = {
+  type: 'object',
+  properties: {
+    institution: { type: 'string', minLength: 1, maxLength: 120 },
+    certificateNumber: { type: 'string', maxLength: 80, nullable: true },
+    interestRateAnnual: { type: 'number', minimum: 0, maximum: 100 },
+    compoundingFrequency: {
+      type: 'string',
+      enum: ['MONTHLY', 'QUARTERLY', 'HALF_YEARLY', 'YEARLY', 'MATURITY'],
+    },
+    tenureMonths: { type: 'integer', minimum: 1, maximum: 600 },
+    startDate: dateOrDateTime,
+    penaltyRate: { type: 'number', minimum: 0, maximum: 50, nullable: true },
+    autoRenew: { type: 'boolean' },
+    notes: { type: 'string', maxLength: 500, nullable: true },
+  },
+};
+
+export const withdrawFixedDepositBody = {
+  type: 'object',
+  properties: {
+    withdrawalDate: dateOrDateTime,
+    actualPayoutAmount: { type: 'number', exclusiveMinimum: 0 },
+    creditAccount: { type: 'boolean', default: false },
+    accountId: id,
+    categoryId: id,
+    notes: { type: 'string', maxLength: 500 },
+  },
+};
+
+export const fixedDepositQuery = {
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: ['ACTIVE', 'MATURED', 'WITHDRAWN_EARLY', 'CLOSED'] },
+    ...paginationQuery,
+    limit: { type: 'integer', minimum: 1, maximum: 100, default: 25 },
+  },
+};
+
+// ─── SMS Audit Queue ──────────────────────────────────────────────────────────
+
+export const smsAuditItemResponse = {
+  type: 'object',
+  properties: {
+    id,
+    userId: id,
+    sender: { type: 'string' },
+    rawMessage: { type: 'string' },
+    receivedAt: dateTime,
+    dedupeHash: { type: 'string' },
+    deviceMessageId: nullableString,
+    status: { type: 'string', enum: ['PENDING', 'APPROVED', 'EDITED', 'REJECTED'] },
+    parseSource: { type: 'string', enum: ['ALGORITHM', 'GEMINI', 'MANUAL'] },
+    confidence: { type: 'number' },
+    title: { type: 'string' },
+    amount: money,
+    type: { type: 'string', enum: ['INCOME', 'EXPENSE'] },
+    categoryId: { ...id, nullable: true },
+    accountId: { ...id, nullable: true },
+    transactionDate: dateTime,
+    notes: nullableString,
+    merchant: nullableString,
+    bankReference: nullableString,
+    currency: { type: 'string' },
+    postedTransactionId: { ...id, nullable: true },
+    reviewedAt: { ...dateTime, nullable: true },
+    rejectionReason: nullableString,
+    createdAt: dateTime,
+    updatedAt: dateTime,
+    category: { ...categoryResponse, nullable: true },
+    account: { ...accountResponse, nullable: true },
+    postedTransaction: { ...transactionResponse, nullable: true },
+  },
+  required: [
+    'id',
+    'userId',
+    'sender',
+    'rawMessage',
+    'receivedAt',
+    'dedupeHash',
+    'status',
+    'parseSource',
+    'confidence',
+    'title',
+    'amount',
+    'type',
+    'transactionDate',
+    'currency',
+    'createdAt',
+    'updatedAt',
+  ],
+};
+
+export const smsAuditListResponse = {
+  type: 'object',
+  properties: {
+    data: { type: 'array', items: smsAuditItemResponse },
+    meta: paginationMeta,
+    counts: {
+      type: 'object',
+      properties: {
+        pending: { type: 'integer' },
+        approved: { type: 'integer' },
+        edited: { type: 'integer' },
+        rejected: { type: 'integer' },
+      },
+      required: ['pending', 'approved', 'edited', 'rejected'],
+    },
+  },
+  required: ['data', 'meta', 'counts'],
+};
+
+export const ingestSmsBody = {
+  type: 'object',
+  properties: {
+    sender: { type: 'string', minLength: 1, maxLength: 80 },
+    rawMessage: { type: 'string', minLength: 1, maxLength: 2000 },
+    receivedAt: dateOrDateTime,
+    deviceMessageId: { type: 'string', maxLength: 120 },
+    accountId: id,
+  },
+  required: ['sender', 'rawMessage'],
+};
+
+export const ingestSmsBatchBody = {
+  type: 'object',
+  properties: {
+    items: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 25,
+      items: ingestSmsBody,
+    },
+  },
+  required: ['items'],
+};
+
+export const ingestSmsResponse = {
+  type: 'object',
+  properties: {
+    status: { type: 'string', enum: ['QUEUED', 'DUPLICATE', 'IGNORED'] },
+    reason: nullableString,
+    item: { ...smsAuditItemResponse, nullable: true },
+  },
+  required: ['status', 'item'],
+};
+
+export const ingestSmsBatchResponse = {
+  type: 'object',
+  properties: {
+    results: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          index: { type: 'integer' },
+          status: { type: 'string', enum: ['QUEUED', 'DUPLICATE', 'IGNORED', 'ERROR'] },
+          reason: nullableString,
+          item: { ...smsAuditItemResponse, nullable: true },
+        },
+        required: ['index', 'status'],
+      },
+    },
+  },
+  required: ['results'],
+};
+
+export const smsAuditQuery = {
+  type: 'object',
+  properties: {
+    status: {
+      type: 'string',
+      enum: ['PENDING', 'APPROVED', 'EDITED', 'REJECTED', 'ALL'],
+      default: 'PENDING',
+    },
+    search: { type: 'string', minLength: 1, maxLength: 120 },
+    ...paginationQuery,
+    limit: { type: 'integer', minimum: 1, maximum: 100, default: 25 },
+  },
+};
+
+export const updateSmsAuditBody = {
+  type: 'object',
+  properties: {
+    title: { type: 'string', minLength: 1, maxLength: 120 },
+    amount: { type: 'number', exclusiveMinimum: 0 },
+    type: { type: 'string', enum: ['INCOME', 'EXPENSE'] },
+    categoryId: { ...id, nullable: true },
+    accountId: { ...id, nullable: true },
+    transactionDate: dateOrDateTime,
+    notes: { type: 'string', maxLength: 500, nullable: true },
+    merchant: { type: 'string', maxLength: 120, nullable: true },
+  },
+};
+
+export const approveSmsAuditBody = {
+  type: 'object',
+  properties: {
+    title: { type: 'string', minLength: 1, maxLength: 120 },
+    amount: { type: 'number', exclusiveMinimum: 0 },
+    type: { type: 'string', enum: ['INCOME', 'EXPENSE'] },
+    categoryId: id,
+    accountId: { ...id, nullable: true },
+    transactionDate: dateOrDateTime,
+    notes: { type: 'string', maxLength: 500, nullable: true },
+    tagIds: { type: 'array', items: id },
+  },
+};
+
+export const rejectSmsAuditBody = {
+  type: 'object',
+  properties: {
+    reason: { type: 'string', maxLength: 300 },
+  },
+};
+
+export const smsAuditApproveResponse = {
+  type: 'object',
+  properties: {
+    item: smsAuditItemResponse,
+    transaction: transactionResponse,
+  },
+  required: ['item', 'transaction'],
+};
+
+export const smsAuditRejectResponse = {
+  type: 'object',
+  properties: {
+    item: smsAuditItemResponse,
+  },
+  required: ['item'],
 };
