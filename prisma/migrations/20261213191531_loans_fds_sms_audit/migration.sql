@@ -20,9 +20,9 @@ CREATE TYPE "SmsAuditStatus" AS ENUM ('PENDING', 'APPROVED', 'EDITED', 'REJECTED
 CREATE TYPE "SmsParseSource" AS ENUM ('ALGORITHM', 'GEMINI', 'MANUAL');
 
 -- AlterTable
-ALTER TABLE "User" ADD COLUMN     "emailVerificationCode" TEXT,
-ADD COLUMN     "emailVerificationExpiresAt" TIMESTAMP(3),
-ADD COLUMN     "isEmailVerified" BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "emailVerificationCode" TEXT,
+ADD COLUMN IF NOT EXISTS "emailVerificationExpiresAt" TIMESTAMP(3),
+ADD COLUMN IF NOT EXISTS "isEmailVerified" BOOLEAN NOT NULL DEFAULT false;
 
 -- CreateTable
 CREATE TABLE "Loan" (
@@ -152,10 +152,17 @@ CREATE INDEX "SmsAuditItem_userId_status_receivedAt_idx" ON "SmsAuditItem"("user
 CREATE UNIQUE INDEX "SmsAuditItem_userId_dedupeHash_key" ON "SmsAuditItem"("userId", "dedupeHash");
 
 -- CreateIndex
-CREATE INDEX "Tag_userId_idx" ON "Tag"("userId");
+CREATE INDEX IF NOT EXISTS "Tag_userId_idx" ON "Tag"("userId");
 
 -- AddForeignKey
-ALTER TABLE "Tag" ADD CONSTRAINT "Tag_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'Tag_userId_fkey'
+  ) THEN
+    ALTER TABLE "Tag" ADD CONSTRAINT "Tag_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+  END IF;
+END $$;
 
 -- AddForeignKey
 ALTER TABLE "Loan" ADD CONSTRAINT "Loan_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
