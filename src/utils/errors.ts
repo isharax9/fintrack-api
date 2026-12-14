@@ -62,7 +62,7 @@ export const formatErrorResponse = (error: unknown, requestId?: string) => {
         error: {
           code: 'VALIDATION_ERROR',
           message: 'Invalid request data',
-          details: error.errors,
+          details: error.issues,
         },
         requestId,
       },

@@ -33,10 +33,10 @@ export const updateFixedDepositSchema = z
     autoRenew: z.boolean().optional(),
     notes: z.string().max(500).nullable().optional(),
     principalAmount: z
-      .undefined({ invalid_type_error: 'principalAmount is immutable and cannot be updated' })
+      .undefined({ error: 'principalAmount is immutable and cannot be updated' })
       .optional(),
     accountId: z
-      .undefined({ invalid_type_error: 'accountId is immutable and cannot be updated' })
+      .undefined({ error: 'accountId is immutable and cannot be updated' })
       .optional(),
   });
 

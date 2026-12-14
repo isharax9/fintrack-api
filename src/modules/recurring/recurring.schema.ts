@@ -24,7 +24,9 @@ export const createRecurringSchema = z.object({
   isActive: z.boolean().optional().default(true),
 });
 
-export const updateRecurringSchema = createRecurringSchema.partial();
+export const updateRecurringSchema = createRecurringSchema.partial().extend({
+  isActive: z.boolean().optional(),
+});
 
 export const recurringParamsSchema = z.object({
   id: z.string().cuid(),

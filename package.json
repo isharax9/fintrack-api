@@ -47,7 +47,7 @@
     "resend": "^6.12.4",
     "tsx": "^4.7.2",
     "typescript": "^5.4.5",
-    "zod": "^3.22.4"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
@@ -59,9 +59,10 @@
     "seed": "tsx prisma/seed.ts"
   },
   "overrides": {
-    "fast-uri": "3.1.8",
+    "fast-uri": "3.1.9",
     "brace-expansion": "5.0.12",
-    "nanoid": "3.3.19"
+    "nanoid": "3.3.19",
+    "glob": "14.0.9"
   }
 }
 

@@ -23,14 +23,14 @@ const envSchema = z.object({
   if (data.NODE_ENV === 'production') {
     if (data.ACCESS_TOKEN_SECRET.length < 32) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: 'ACCESS_TOKEN_SECRET must be at least 32 characters in production',
         path: ['ACCESS_TOKEN_SECRET'],
       });
     }
     if (data.REFRESH_TOKEN_SECRET.length < 32) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         message: 'REFRESH_TOKEN_SECRET must be at least 32 characters in production',
         path: ['REFRESH_TOKEN_SECRET'],
       });
@@ -48,7 +48,7 @@ try {
 } catch (error) {
   console.error("Environment Variable Validation Error:");
   if (error instanceof z.ZodError) {
-    console.error(error.errors);
+    console.error(error.issues);
   }
   if (process.env.NODE_ENV === 'production') {
     process.exit(1);

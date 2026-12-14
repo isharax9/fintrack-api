@@ -6,7 +6,9 @@ export const createAccountSchema = z.object({
   balance: z.number().optional().default(0),
 });
 
-export const updateAccountSchema = createAccountSchema.partial();
+export const updateAccountSchema = createAccountSchema.partial().extend({
+  balance: z.number().optional(),
+});
 
 export const accountParamsSchema = z.object({
   id: z.string().cuid(),
