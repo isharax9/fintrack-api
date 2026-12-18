@@ -1247,6 +1247,7 @@ export const ingestSmsBody = {
     receivedAt: dateOrDateTime,
     deviceMessageId: { type: 'string', maxLength: 120 },
     accountId: id,
+    autoPost: { type: 'boolean' },
   },
   required: ['sender', 'rawMessage'],
 };
@@ -1260,6 +1261,7 @@ export const ingestSmsBatchBody = {
       maxItems: 25,
       items: ingestSmsBody,
     },
+    autoPost: { type: 'boolean' },
   },
   required: ['items'],
 };
@@ -1267,8 +1269,9 @@ export const ingestSmsBatchBody = {
 export const ingestSmsResponse = {
   type: 'object',
   properties: {
-    status: { type: 'string', enum: ['QUEUED', 'DUPLICATE', 'IGNORED'] },
+    status: { type: 'string', enum: ['QUEUED', 'AUTO_POSTED', 'DUPLICATE', 'IGNORED'] },
     reason: nullableString,
+    transactionId: nullableString,
     item: { ...smsAuditItemResponse, nullable: true },
   },
   required: ['status', 'item'],
@@ -1283,8 +1286,9 @@ export const ingestSmsBatchResponse = {
         type: 'object',
         properties: {
           index: { type: 'integer' },
-          status: { type: 'string', enum: ['QUEUED', 'DUPLICATE', 'IGNORED', 'ERROR'] },
+          status: { type: 'string', enum: ['QUEUED', 'AUTO_POSTED', 'DUPLICATE', 'IGNORED', 'ERROR'] },
           reason: nullableString,
+          transactionId: nullableString,
           item: { ...smsAuditItemResponse, nullable: true },
         },
         required: ['index', 'status'],

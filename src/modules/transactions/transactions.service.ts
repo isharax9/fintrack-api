@@ -1428,13 +1428,61 @@ export const parseBillReceipt = async (
 
 // ─── Bank / Transaction SMS Parsing ──────────────────────────────────────────
 
+const KNOWN_FINANCIAL_SENDER_PATTERNS: RegExp[] = [
+  /^boc(?:online|sms|alert)?$/i,
+  /^sampath(?:txn|bank|alert)?$/i,
+  /^dfcc(?:\s*bank)?$/i,
+  /^hnb(?:\s*bank)?$/i,
+  /^com(?:bank|mercial(?:\s*bank)?)$/i,
+  /^seylan(?:\s*bank)?$/i,
+  /^ndb(?:\s*bank)?$/i,
+  /^ntb(?:\s*bank)?$/i,
+  /^peoples(?:\s*bank)?$/i,
+  /^pabc$/i,
+  /^pan\s*asia/i,
+  /^cargills(?:\s*bank)?$/i,
+  /^union\s*bank$/i,
+  /^hsbc$/i,
+  /^scb$/i,
+  /^amex$/i,
+  /^frimi$/i,
+  /^genie$/i,
+  /^koko$/i,
+  /^mintpay$/i,
+  /^softlogic\s*fd$/i,
+  /^dialog\s*bill$/i,
+  /^edl(?:\s*e-?bill)?$/i,
+  /^slt(?:-|\s*)?mobitel$/i,
+  /^uber\s*rides$/i,
+  /^pickme$/i,
+  /^quicknaya$/i,
+  /^fastloanlk$/i,
+  /^trustloanlk$/i,
+];
+
+const BLOCKED_SENDER_PATTERN = /(?:otp|promo|dialog4u|marketing|ads)$/i;
+
+export const isKnownFinancialSender = (sender: string): boolean => {
+  const clean = sender.trim();
+  if (!clean || BLOCKED_SENDER_PATTERN.test(clean)) return false;
+  return KNOWN_FINANCIAL_SENDER_PATTERNS.some((pattern) => pattern.test(clean));
+};
+
 export const isTransactionalSms = (
-  _sender: string,
+  sender: string,
   rawMessage: string,
 ): { isTransactional: boolean; reason?: string } => {
   const msg = rawMessage.trim();
   if (!msg) {
     return { isTransactional: false, reason: 'Empty SMS message' };
+  }
+
+  const cleanSender = sender.trim();
+  if (cleanSender && /(?:^|\b)otp\b|otp$/i.test(cleanSender)) {
+    return { isTransactional: false, reason: 'OTP sender blocked' };
+  }
+  if (cleanSender && /(?:promo|dialog4u)$/i.test(cleanSender)) {
+    return { isTransactional: false, reason: 'Promotional sender blocked' };
   }
 
   const otpPattern =
@@ -1444,7 +1492,7 @@ export const isTransactionalSms = (
   }
 
   const debitCreditVerbPattern =
-    /\b(debited|debit|credited|credit|spent|spend|purchase|purchased|withdrawn|withdrawal|paid|charged|deposited|deposit|received|salary|refund|refunded|sent\s+to|transferred|inward|pos\s+txn|atm\s+wdl|\bdr\b|\bcr\b)\b/i;
+    /\b(debited|debit|credited|credit|spent|spend|purchase|purchased|withdrawn|withdrawal|paid|payment|charged|deposited|deposit|received|salary|payroll|bonus|allowance|remittance|dividend|refund|refunded|sent\s+to|transferred|inward|outward|pos\s+txn|atm\s+wdl|auto-?debit|subscription|renewed|billed|standing\s+order|emi|installment|repaid|repayment|matured|interest\s+credited|\bdr\.?\b|\bcr\.?\b)\b/i;
 
   const promoPattern =
     /\b(offer|win|discount|cashback\s+promo|apply\s+now|pre-?approved|eligible|voucher|up\s+to\s+\d+%|enjoy\s+\d+%)\b/i;
@@ -1474,6 +1522,7 @@ export const isTransactionalSms = (
 
 export interface BankSmsParsedResult {
   isTransactional: true;
+  isKnownSender: boolean;
   title: string;
   merchant?: string;
   amount: number;
@@ -1536,9 +1585,9 @@ export const parseBankSmsOffline = (
 
   // Determine INCOME vs EXPENSE
   const incomePattern =
-    /\b(credited|credit\s+of|received|deposited|salary|refund|refunded|inward|cashback|transfer(?:red)?\s+from)\b|\bCR\b/i;
+    /\b(credited|credit\s+of|received|deposited|salary|payroll|bonus|allowance|remittance|dividend|interest\s+credited|matured|refund|refunded|inward|cashback|transfer(?:red)?\s+from)\b|\bCR\.?\b/i;
   const expensePattern =
-    /\b(debited|debit\s+of|spent|purchase|purchased|pos|atm|withdrawn|withdrawal|paid|charged|sent\s+to|payment\s+to)\b|\bDR\b/i;
+    /\b(debited|debit\s+of|spent|purchase|purchased|pos|atm|withdrawn|withdrawal|paid|charged|sent\s+to|payment\s+to|bill\s+payment|auto-?debit|subscription|renewed|billed|emi|installment|standing\s+order|loan\s+repayment)\b|\bDR\.?\b/i;
 
   let type: 'INCOME' | 'EXPENSE' = 'EXPENSE';
   let typeConfidence = 0;
@@ -1615,9 +1664,10 @@ export const parseBankSmsOffline = (
       { pattern: /\b(seylan)\b/i, accountMatch: /seylan|bank/i },
       { pattern: /\b(ndb)\b/i, accountMatch: /ndb|bank/i },
       { pattern: /\b(ntb|nations\s*trust)\b/i, accountMatch: /ntb|nations|bank/i },
-      { pattern: /\b(boc|bank\s*of\s*ceylon)\b/i, accountMatch: /boc|ceylon|bank/i },
+      { pattern: /\b(boc|boconline|bank\s*of\s*ceylon)\b/i, accountMatch: /boc|ceylon|bank/i },
+      { pattern: /\b(dfcc)\b/i, accountMatch: /dfcc|bank/i },
       { pattern: /\b(peoples\s*bank)\b/i, accountMatch: /peoples|bank/i },
-      { pattern: /\b(frimi|genie|ez\s*cash|mcash)\b/i, accountMatch: /frimi|genie|wallet/i },
+      { pattern: /\b(frimi|genie|koko|mintpay|ez\s*cash|mcash)\b/i, accountMatch: /frimi|genie|koko|mintpay|wallet/i },
       { pattern: /\b(credit\s*card|visa|mastercard|card)\b/i, accountMatch: /card|credit/i },
     ];
     for (const alias of bankAliasPatterns) {
@@ -1651,9 +1701,12 @@ export const parseBankSmsOffline = (
   const dateObj = extractReceiptDate(msg);
   const dateStr = dateObj.matched ? dateObj.date : receivedAt.toISOString().split('T')[0];
 
+  const knownSender = isKnownFinancialSender(sender);
+
   let confidence = 0;
   if (amount > 0) confidence += 0.35;
   confidence += typeConfidence;
+  if (knownSender) confidence += 0.1;
   if (merchant) confidence += 0.15;
   if (categoryMatchedConfidently) confidence += 0.15;
   if (accountMatchedConfidently) confidence += 0.05;
@@ -1662,6 +1715,7 @@ export const parseBankSmsOffline = (
 
   return {
     isTransactional: true,
+    isKnownSender: knownSender,
     title,
     merchant: merchant || undefined,
     amount,
@@ -1743,6 +1797,7 @@ export const parseBankSms = async (
 
       return {
         isTransactional: true,
+        isKnownSender: isKnownFinancialSender(params.sender),
         title: geminiResult.title,
         merchant: geminiResult.merchant,
         amount: roundMoney(geminiResult.amount),

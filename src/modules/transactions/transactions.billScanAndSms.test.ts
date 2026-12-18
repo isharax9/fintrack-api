@@ -383,5 +383,50 @@ describe('bill scanning & bank SMS parsing', () => {
         expect(res.categoryId).toBe('cat_util');
       }
     });
+
+    it('recognizes Sri Lankan known bank senders and blocks OTP/promo senders', async () => {
+      const { isKnownFinancialSender, isTransactionalSms, parseBankSmsOffline } = await import(
+        './transactions.service'
+      );
+
+      expect(isKnownFinancialSender('BOC')).toBe(true);
+      expect(isKnownFinancialSender('BOCONLINE')).toBe(true);
+      expect(isKnownFinancialSender('SAMPATHTXN')).toBe(true);
+      expect(isKnownFinancialSender('DFCC Bank')).toBe(true);
+      expect(isKnownFinancialSender('SoftlogicFD')).toBe(true);
+      expect(isKnownFinancialSender('KOKO')).toBe(true);
+      expect(isKnownFinancialSender('sampathotp')).toBe(false);
+      expect(isKnownFinancialSender('DialogPROMO')).toBe(false);
+
+      expect(
+        isTransactionalSms('sampathotp', 'Your code is 482910 for Rs. 5,000 payment').isTransactional,
+      ).toBe(false);
+      expect(
+        isTransactionalSms('DialogPROMO', 'Get 50% off on Rs. 1,000 data pack!').isTransactional,
+      ).toBe(false);
+
+      const bocSalary = parseBankSmsOffline(
+        'BOC',
+        'BOC Alert: Your A/C XX4411 credited with LKR 185,000.00 Salary from HELASOFT on 2026-12-18.',
+        new Date('2026-12-18T08:00:00Z'),
+        sampleCategories,
+        sampleAccounts,
+      );
+      expect(bocSalary.isKnownSender).toBe(true);
+      expect(bocSalary.type).toBe('INCOME');
+      expect(bocSalary.amount).toBe(185000);
+      expect(bocSalary.confidence).toBeGreaterThanOrEqual(0.85);
+
+      const subAutoDebit = parseBankSmsOffline(
+        'SAMPATHTXN',
+        'Sampath Card ending 9912 auto-debit LKR 2,499.00 for Netflix Subscription renewed.',
+        new Date('2026-12-18T09:00:00Z'),
+        sampleCategories,
+        sampleAccounts,
+      );
+      expect(subAutoDebit.isKnownSender).toBe(true);
+      expect(subAutoDebit.type).toBe('EXPENSE');
+      expect(subAutoDebit.amount).toBe(2499);
+    });
   });
 });

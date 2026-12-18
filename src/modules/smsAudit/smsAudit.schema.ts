@@ -11,10 +11,12 @@ export const ingestSmsSchema = z.object({
   receivedAt: dateSchema.optional(),
   deviceMessageId: z.string().trim().max(120).optional(),
   accountId: z.string().cuid().optional(),
+  autoPost: z.boolean().optional().default(false),
 });
 
 export const ingestSmsBatchSchema = z.object({
   items: z.array(ingestSmsSchema).min(1).max(25),
+  autoPost: z.boolean().optional(),
 });
 
 export const smsAuditQuerySchema = z.object({

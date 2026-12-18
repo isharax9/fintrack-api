@@ -403,4 +403,107 @@ describe('smsAudit service', () => {
     expect(res.results[1].status).toBe('DUPLICATE');
     expect(mocks.prisma.smsAuditItem.create).toHaveBeenCalledTimes(1);
   });
+
+  it('auto-posts high-confidence known-bank SMS when autoPost is enabled', async () => {
+    const smsAuditService = await import('./smsAudit.service');
+
+    mocks.parseBankSms.mockResolvedValueOnce({
+      isTransactional: true,
+      isKnownSender: true,
+      title: 'Acme Salary',
+      merchant: 'Acme Salary',
+      amount: 185000,
+      type: 'INCOME',
+      categoryId: 'cat_income',
+      categoryName: 'Income',
+      accountId: 'acc_boc',
+      accountName: 'BOC Savings',
+      bankReference: 'SAL1234',
+      date: '2026-12-18',
+      currency: 'LKR',
+      parseSource: 'ALGORITHM',
+      confidence: 0.95,
+    });
+
+    mocks.prisma.smsAuditItem.findUnique.mockResolvedValueOnce(null);
+    mocks.prisma.transaction.create.mockResolvedValueOnce({
+      id: 'tx_auto_1',
+      title: 'Acme Salary',
+      amount: 185000,
+      type: TransactionType.INCOME,
+    });
+    mocks.prisma.account.update.mockResolvedValueOnce({ id: 'acc_boc', balance: 285000 });
+    mocks.prisma.smsAuditItem.create.mockResolvedValueOnce({
+      id: 'sms_auto_1',
+      sender: 'BOC',
+      status: SmsAuditStatus.APPROVED,
+      postedTransactionId: 'tx_auto_1',
+      amount: 185000,
+    });
+
+    const res = await smsAuditService.ingestSms(
+      'user_1',
+      {
+        sender: 'BOC',
+        rawMessage: 'BOC: Your A/C credited with LKR 185,000.00 from ACME SALARY. Ref SAL1234',
+        autoPost: true,
+      },
+      { requestId: 'req_auto_1' },
+    );
+
+    expect(res.status).toBe('AUTO_POSTED');
+    expect('transactionId' in res ? res.transactionId : null).toBe('tx_auto_1');
+    expect(mocks.prisma.transaction.create).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.account.update).toHaveBeenCalledWith({
+      where: { id: 'acc_boc' },
+      data: { balance: { increment: 185000 } },
+    });
+    expect(mocks.prisma.smsAuditItem.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: SmsAuditStatus.APPROVED,
+          postedTransactionId: 'tx_auto_1',
+        }),
+      }),
+    );
+  });
+
+  it('queues SMS for review even when autoPost is true if sender is unknown or confidence is low', async () => {
+    const smsAuditService = await import('./smsAudit.service');
+
+    mocks.parseBankSms.mockResolvedValueOnce({
+      isTransactional: true,
+      isKnownSender: false,
+      title: 'Unknown Transfer',
+      amount: 5000,
+      type: 'EXPENSE',
+      categoryId: 'cat_food',
+      categoryName: 'Food',
+      date: '2026-12-18',
+      currency: 'LKR',
+      parseSource: 'ALGORITHM',
+      confidence: 0.9,
+    });
+
+    mocks.prisma.smsAuditItem.findUnique.mockResolvedValueOnce(null);
+    mocks.prisma.smsAuditItem.create.mockResolvedValueOnce({
+      id: 'sms_q_1',
+      sender: '+94701234567',
+      status: SmsAuditStatus.PENDING,
+      amount: 5000,
+    });
+
+    const res = await smsAuditService.ingestSms(
+      'user_1',
+      {
+        sender: '+94701234567',
+        rawMessage: 'Paid LKR 5,000.00 to shop',
+        autoPost: true,
+      },
+      { requestId: 'req_q_1' },
+    );
+
+    expect(res.status).toBe('QUEUED');
+    expect(mocks.prisma.transaction.create).not.toHaveBeenCalled();
+  });
 });

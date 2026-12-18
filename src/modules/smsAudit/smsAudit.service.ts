@@ -88,7 +88,126 @@ export const ingestSms = async (
     };
   }
 
+  const shouldAutoPost =
+    Boolean(data.autoPost) &&
+    parsed.isKnownSender &&
+    parsed.confidence >= 0.85 &&
+    parsed.amount > 0 &&
+    Boolean(parsed.categoryId);
+
   try {
+    if (shouldAutoPost) {
+      const { item, transaction } = await prisma.$transaction(async (tx) => {
+        const reviewedAt = new Date();
+        const txDate = new Date(parsed.date);
+        const notes = parsed.bankReference
+          ? `SMS Ref: ${parsed.bankReference}`
+          : `Auto-posted from ${data.sender.trim()} SMS`;
+
+        const txData: Prisma.TransactionCreateInput = {
+          user: { connect: { id: userId } },
+          category: { connect: { id: parsed.categoryId } },
+          title: parsed.title,
+          amount: parsed.amount,
+          type: parsed.type,
+          date: txDate,
+          notes,
+        };
+        if (parsed.accountId) {
+          txData.account = { connect: { id: parsed.accountId } };
+        }
+
+        const createdTx = await tx.transaction.create({
+          data: txData,
+          include: { category: true, account: true, tags: true },
+        });
+
+        if (parsed.accountId) {
+          const delta = parsed.type === 'INCOME' ? parsed.amount : -parsed.amount;
+          await tx.account.update({
+            where: { id: parsed.accountId },
+            data: { balance: { increment: delta } },
+          });
+        }
+
+        const created = await tx.smsAuditItem.create({
+          data: {
+            userId,
+            sender: data.sender.trim(),
+            rawMessage: data.rawMessage.trim(),
+            receivedAt,
+            dedupeHash,
+            deviceMessageId: data.deviceMessageId,
+            status: SmsAuditStatus.APPROVED,
+            reviewedAt,
+            postedTransactionId: createdTx.id,
+            parseSource:
+              parsed.parseSource === 'GEMINI'
+                ? SmsParseSource.GEMINI
+                : SmsParseSource.ALGORITHM,
+            confidence: parsed.confidence,
+            title: parsed.title,
+            amount: parsed.amount,
+            type: parsed.type,
+            categoryId: parsed.categoryId,
+            accountId: parsed.accountId || null,
+            transactionDate: txDate,
+            merchant: parsed.merchant,
+            bankReference: parsed.bankReference,
+            currency: parsed.currency,
+            notes,
+          },
+          include: smsAuditInclude,
+        });
+
+        await createNotification(
+          {
+            userId,
+            type: NotificationType.SYSTEM,
+            title: 'Auto-posted SMS transaction',
+            message: `${parsed.title} (${parsed.currency} ${parsed.amount.toFixed(2)}) from ${data.sender.trim()} was automatically recorded.`,
+            entityType: 'SmsAuditItem',
+            entityId: created.id,
+            metadata: {
+              sender: created.sender,
+              amount: parsed.amount,
+              type: parsed.type,
+              title: parsed.title,
+              postedTransactionId: createdTx.id,
+            },
+          },
+          tx,
+        );
+
+        await createAuditLog(
+          {
+            userId,
+            action: 'SMS_AUDIT_AUTO_POSTED',
+            entityType: 'SmsAuditItem',
+            entityId: created.id,
+            ...metadata,
+            metadata: {
+              sender: created.sender,
+              parseSource: created.parseSource,
+              confidence: parsed.confidence,
+              postedTransactionId: createdTx.id,
+              amount: created.amount.toString(),
+              type: parsed.type,
+            },
+          },
+          tx,
+        );
+
+        return { item: created, transaction: createdTx };
+      });
+
+      return {
+        status: 'AUTO_POSTED' as const,
+        transactionId: transaction.id,
+        item,
+      };
+    }
+
     const item = await prisma.$transaction(async (tx) => {
       const created = await tx.smsAuditItem.create({
         data: {
@@ -189,8 +308,9 @@ export const ingestSmsBatch = async (
   const seenHashes = new Set<string>();
   const results: Array<{
     index: number;
-    status: 'QUEUED' | 'DUPLICATE' | 'IGNORED' | 'ERROR';
+    status: 'QUEUED' | 'AUTO_POSTED' | 'DUPLICATE' | 'IGNORED' | 'ERROR';
     item?: unknown;
+    transactionId?: string | null;
     reason?: string;
   }> = [];
 
@@ -219,12 +339,17 @@ export const ingestSmsBatch = async (
       }
 
       const outcome = await ingestSms(userId, entry, metadata);
-      if (outcome.status === 'QUEUED' || outcome.status === 'DUPLICATE') {
+      if (
+        outcome.status === 'QUEUED' ||
+        outcome.status === 'AUTO_POSTED' ||
+        outcome.status === 'DUPLICATE'
+      ) {
         seenHashes.add(dedupeHash);
         results.push({
           index,
           status: outcome.status,
           item: outcome.item,
+          transactionId: 'transactionId' in outcome ? outcome.transactionId : null,
         });
       } else {
         results.push({

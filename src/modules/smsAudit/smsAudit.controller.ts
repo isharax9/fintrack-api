@@ -15,13 +15,20 @@ export const ingest = async (request: FastifyRequest, reply: FastifyReply) => {
   const { userId } = getAuthContext(request);
   const data = ingestSmsSchema.parse(request.body);
   const result = await smsAuditService.ingestSms(userId, data, getRequestMetadata(request));
-  return reply.code(result.status === 'QUEUED' ? 201 : 200).send(result);
+  const code = result.status === 'QUEUED' || result.status === 'AUTO_POSTED' ? 201 : 200;
+  return reply.code(code).send(result);
 };
 
 export const ingestBatch = async (request: FastifyRequest, reply: FastifyReply) => {
   const { userId } = getAuthContext(request);
-  const { items } = ingestSmsBatchSchema.parse(request.body);
-  const result = await smsAuditService.ingestSmsBatch(userId, items, getRequestMetadata(request));
+  const { items, autoPost } = ingestSmsBatchSchema.parse(request.body);
+  const normalizedItems =
+    autoPost !== undefined ? items.map((item) => ({ ...item, autoPost })) : items;
+  const result = await smsAuditService.ingestSmsBatch(
+    userId,
+    normalizedItems,
+    getRequestMetadata(request),
+  );
   return reply.send(result);
 };
 
