@@ -20,6 +20,10 @@ import {
 } from './smsAudit.schema';
 
 const BUCKET_MS = 5 * 60 * 1000;
+const SMS_AUDIT_TX_OPTIONS = {
+  maxWait: 10_000,
+  timeout: 20_000,
+} as const;
 
 export const computeSmsDedupeHash = (
   userId: string,
@@ -104,18 +108,16 @@ export const ingestSms = async (
           ? `SMS Ref: ${parsed.bankReference}`
           : `Auto-posted from ${data.sender.trim()} SMS`;
 
-        const txData: Prisma.TransactionCreateInput = {
-          user: { connect: { id: userId } },
-          category: { connect: { id: parsed.categoryId } },
+        const txData: Prisma.TransactionUncheckedCreateInput = {
+          userId,
+          categoryId: parsed.categoryId,
+          accountId: parsed.accountId || null,
           title: parsed.title,
           amount: parsed.amount,
           type: parsed.type,
           date: txDate,
           notes,
         };
-        if (parsed.accountId) {
-          txData.account = { connect: { id: parsed.accountId } };
-        }
 
         const createdTx = await tx.transaction.create({
           data: txData,
@@ -199,7 +201,7 @@ export const ingestSms = async (
         );
 
         return { item: created, transaction: createdTx };
-      });
+      }, SMS_AUDIT_TX_OPTIONS);
 
       return {
         status: 'AUTO_POSTED' as const,
@@ -272,7 +274,7 @@ export const ingestSms = async (
       );
 
       return created;
-    });
+    }, SMS_AUDIT_TX_OPTIONS);
 
     return {
       status: 'QUEUED' as const,
@@ -506,7 +508,7 @@ export const updateSmsAuditItem = async (
     );
 
     return updated;
-  });
+  }, SMS_AUDIT_TX_OPTIONS);
 };
 
 export const approveSmsAuditItem = async (
@@ -515,68 +517,69 @@ export const approveSmsAuditItem = async (
   data: ApproveSmsAuditInput,
   metadata: RequestMetadata,
 ) => {
+  const item = await prisma.smsAuditItem.findUnique({ where: { id } });
+  if (!item || item.userId !== userId) {
+    throw notFound('SMS audit item not found');
+  }
+
+  if (item.status !== SmsAuditStatus.PENDING) {
+    throw conflict(`SMS audit item has already been ${item.status.toLowerCase()}`);
+  }
+
+  const title = data.title ?? item.title;
+  const amount = data.amount ?? Number(item.amount);
+  const type = data.type ?? item.type;
+  const categoryId = data.categoryId ?? item.categoryId;
+  const accountId = data.accountId !== undefined ? data.accountId : item.accountId;
+  const transactionDate = data.transactionDate
+    ? new Date(data.transactionDate)
+    : item.transactionDate;
+  const notes = data.notes !== undefined ? data.notes : item.notes;
+
+  if (!categoryId) {
+    throw badRequest('categoryId is required to approve an SMS transaction');
+  }
+
+  const uniqueTagIds = data.tagIds && data.tagIds.length > 0 ? [...new Set(data.tagIds)] : [];
+  const [category, account, tags] = await Promise.all([
+    prisma.category.findUnique({ where: { id: categoryId } }),
+    accountId ? prisma.account.findUnique({ where: { id: accountId } }) : Promise.resolve(null),
+    uniqueTagIds.length > 0
+      ? prisma.tag.findMany({ where: { id: { in: uniqueTagIds }, userId } })
+      : Promise.resolve([]),
+  ]);
+
+  if (!category || category.userId !== userId) {
+    throw badRequest('Invalid category');
+  }
+
+  if (accountId && (!account || account.userId !== userId)) {
+    throw badRequest('Invalid account');
+  }
+
+  if (uniqueTagIds.length > 0 && tags.length !== uniqueTagIds.length) {
+    throw badRequest('Invalid tag');
+  }
+
+  const overridesSupplied =
+    (data.title !== undefined && data.title !== item.title) ||
+    (data.amount !== undefined && data.amount !== Number(item.amount)) ||
+    (data.type !== undefined && data.type !== item.type) ||
+    (data.categoryId !== undefined && data.categoryId !== item.categoryId) ||
+    (data.accountId !== undefined && data.accountId !== item.accountId) ||
+    (data.transactionDate !== undefined &&
+      new Date(data.transactionDate).getTime() !== item.transactionDate.getTime()) ||
+    (data.notes !== undefined && data.notes !== item.notes) ||
+    uniqueTagIds.length > 0;
+
+  const previouslyEdited = item.updatedAt.getTime() > item.createdAt.getTime();
+  const finalStatus =
+    overridesSupplied || previouslyEdited ? SmsAuditStatus.EDITED : SmsAuditStatus.APPROVED;
+  const reviewedAt = new Date();
+  const txNotes =
+    notes || (item.bankReference ? `SMS Ref: ${item.bankReference}` : `From ${item.sender} SMS`);
+
   return prisma.$transaction(async (tx) => {
-    const item = await tx.smsAuditItem.findUnique({ where: { id } });
-    if (!item || item.userId !== userId) {
-      throw notFound('SMS audit item not found');
-    }
-
-    if (item.status !== SmsAuditStatus.PENDING) {
-      throw conflict(`SMS audit item has already been ${item.status.toLowerCase()}`);
-    }
-
-    const title = data.title ?? item.title;
-    const amount = data.amount ?? Number(item.amount);
-    const type = data.type ?? item.type;
-    const categoryId = data.categoryId ?? item.categoryId;
-    const accountId = data.accountId !== undefined ? data.accountId : item.accountId;
-    const transactionDate = data.transactionDate
-      ? new Date(data.transactionDate)
-      : item.transactionDate;
-    const notes = data.notes !== undefined ? data.notes : item.notes;
-
-    if (!categoryId) {
-      throw badRequest('categoryId is required to approve an SMS transaction');
-    }
-
-    const category = await tx.category.findUnique({ where: { id: categoryId } });
-    if (!category || category.userId !== userId) {
-      throw badRequest('Invalid category');
-    }
-
-    if (accountId) {
-      const account = await tx.account.findUnique({ where: { id: accountId } });
-      if (!account || account.userId !== userId) {
-        throw badRequest('Invalid account');
-      }
-    }
-
-    if (data.tagIds && data.tagIds.length > 0) {
-      const tags = await tx.tag.findMany({
-        where: { id: { in: data.tagIds }, userId },
-        select: { id: true },
-      });
-      if (tags.length !== new Set(data.tagIds).size) {
-        throw badRequest('Invalid tag');
-      }
-    }
-
-    const overridesSupplied =
-      (data.title !== undefined && data.title !== item.title) ||
-      (data.amount !== undefined && data.amount !== Number(item.amount)) ||
-      (data.type !== undefined && data.type !== item.type) ||
-      (data.categoryId !== undefined && data.categoryId !== item.categoryId) ||
-      (data.accountId !== undefined && data.accountId !== item.accountId) ||
-      (data.transactionDate !== undefined &&
-        new Date(data.transactionDate).getTime() !== item.transactionDate.getTime()) ||
-      (data.notes !== undefined && data.notes !== item.notes) ||
-      Boolean(data.tagIds && data.tagIds.length > 0);
-
-    const previouslyEdited = item.updatedAt.getTime() > item.createdAt.getTime();
-    const finalStatus =
-      overridesSupplied || previouslyEdited ? SmsAuditStatus.EDITED : SmsAuditStatus.APPROVED;
-    const reviewedAt = new Date();
-
     const claim = await tx.smsAuditItem.updateMany({
       where: {
         id: item.id,
@@ -600,42 +603,36 @@ export const approveSmsAuditItem = async (
       throw conflict('SMS audit item has already been reviewed');
     }
 
-    const txData: Prisma.TransactionCreateInput = {
-      user: { connect: { id: userId } },
-      category: { connect: { id: categoryId } },
+    const txData: Prisma.TransactionUncheckedCreateInput = {
+      userId,
+      categoryId,
+      accountId: accountId ?? null,
       title,
       amount,
       type,
       date: transactionDate,
-      notes: notes || (item.bankReference ? `SMS Ref: ${item.bankReference}` : `From ${item.sender} SMS`),
+      notes: txNotes,
     };
-
-    if (accountId) {
-      txData.account = { connect: { id: accountId } };
-    }
-    if (data.tagIds && data.tagIds.length > 0) {
-      txData.tags = { connect: data.tagIds.map((tagId) => ({ id: tagId })) };
+    if (uniqueTagIds.length > 0) {
+      txData.tags = { connect: uniqueTagIds.map((tagId) => ({ id: tagId })) };
     }
 
-    const transaction = await tx.transaction.create({
-      data: txData,
-      include: { category: true, account: true, tags: true },
-    });
+    const createdTx = await tx.transaction.create({ data: txData });
 
+    let updatedAccount = account;
     if (accountId) {
       const delta = type === 'INCOME' ? amount : -amount;
-      await tx.account.update({
+      updatedAccount = await tx.account.update({
         where: { id: accountId },
         data: { balance: { increment: delta } },
       });
     }
 
-    const updatedItem = await tx.smsAuditItem.update({
+    const updatedItemScalar = await tx.smsAuditItem.update({
       where: { id: item.id },
       data: {
-        postedTransactionId: transaction.id,
+        postedTransactionId: createdTx.id,
       },
-      include: smsAuditInclude,
     });
 
     await createAuditLog(
@@ -643,11 +640,11 @@ export const approveSmsAuditItem = async (
         userId,
         action: 'SMS_AUDIT_APPROVED',
         entityType: 'SmsAuditItem',
-        entityId: updatedItem.id,
+        entityId: updatedItemScalar.id,
         ...metadata,
         metadata: {
           status: finalStatus,
-          postedTransactionId: transaction.id,
+          postedTransactionId: createdTx.id,
           amount: amount.toString(),
           type,
           accountId: accountId ?? null,
@@ -656,11 +653,25 @@ export const approveSmsAuditItem = async (
       tx,
     );
 
+    const transaction = {
+      ...createdTx,
+      category,
+      account: updatedAccount ?? null,
+      tags,
+    };
+
+    const updatedItem = {
+      ...updatedItemScalar,
+      category,
+      account: updatedAccount ?? null,
+      postedTransaction: createdTx,
+    };
+
     return {
       item: updatedItem,
       transaction,
     };
-  });
+  }, SMS_AUDIT_TX_OPTIONS);
 };
 
 export const rejectSmsAuditItem = async (
@@ -717,7 +728,7 @@ export const rejectSmsAuditItem = async (
     );
 
     return { item: updated! };
-  });
+  }, SMS_AUDIT_TX_OPTIONS);
 };
 
 export const deleteSmsAuditItem = async (
@@ -744,5 +755,5 @@ export const deleteSmsAuditItem = async (
       },
       tx,
     );
-  });
+  }, SMS_AUDIT_TX_OPTIONS);
 };

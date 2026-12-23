@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { Prisma } from '@prisma/client';
 import { badRequest, formatErrorResponse } from './errors';
 import { z } from 'zod';
 
@@ -50,5 +51,23 @@ describe('error formatting', () => {
         requestId: 'req-3',
       },
     });
+  });
+
+  it('maps Prisma P2028 transaction timeout to 503 and P2034 write conflict to 409', () => {
+    const p2028 = new Prisma.PrismaClientKnownRequestError('Transaction already closed', {
+      code: 'P2028',
+      clientVersion: '5.22.0',
+    });
+    const timeoutRes = formatErrorResponse(p2028, 'req-4');
+    expect(timeoutRes.statusCode).toBe(503);
+    expect(timeoutRes.body.error.code).toBe('SERVICE_UNAVAILABLE');
+
+    const p2034 = new Prisma.PrismaClientKnownRequestError('Write conflict', {
+      code: 'P2034',
+      clientVersion: '5.22.0',
+    });
+    const conflictRes = formatErrorResponse(p2034, 'req-5');
+    expect(conflictRes.statusCode).toBe(409);
+    expect(conflictRes.body.error.code).toBe('CONFLICT');
   });
 });

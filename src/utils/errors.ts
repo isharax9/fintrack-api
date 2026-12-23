@@ -98,6 +98,32 @@ export const formatErrorResponse = (error: unknown, requestId?: string) => {
     };
   }
 
+  if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') {
+    return {
+      statusCode: 409,
+      body: {
+        error: {
+          code: 'CONFLICT',
+          message: 'Concurrent modification detected. Please retry.',
+        },
+        requestId,
+      },
+    };
+  }
+
+  if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028') {
+    return {
+      statusCode: 503,
+      body: {
+        error: {
+          code: 'SERVICE_UNAVAILABLE',
+          message: 'Database transaction timed out. Please retry.',
+        },
+        requestId,
+      },
+    };
+  }
+
   if (
     typeof error === 'object' &&
     error !== null &&

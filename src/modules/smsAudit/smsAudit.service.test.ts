@@ -506,4 +506,88 @@ describe('smsAudit service', () => {
     expect(res.status).toBe('QUEUED');
     expect(mocks.prisma.transaction.create).not.toHaveBeenCalled();
   });
+
+  it('validates item/category/account before opening $transaction, passes extended timeout, and uses scalar FKs in approveSmsAuditItem', async () => {
+    const smsAuditService = await import('./smsAudit.service');
+    const now = new Date('2026-12-18T10:00:00.000Z');
+
+    mocks.prisma.smsAuditItem.findUnique.mockResolvedValueOnce({
+      id: 'sms_opt_1',
+      userId: 'user_1',
+      sender: 'BOC',
+      rawMessage: 'BOC Debit 2450',
+      status: SmsAuditStatus.PENDING,
+      parseSource: SmsParseSource.ALGORITHM,
+      title: 'Keells',
+      amount: 2450,
+      type: TransactionType.EXPENSE,
+      categoryId: 'cat_food',
+      accountId: 'acc_1',
+      transactionDate: now,
+      notes: null,
+      bankReference: '9911',
+      createdAt: now,
+      updatedAt: now,
+    });
+    mocks.prisma.category.findUnique.mockResolvedValueOnce({ id: 'cat_food', userId: 'user_1' });
+    mocks.prisma.account.findUnique.mockResolvedValueOnce({ id: 'acc_1', userId: 'user_1' });
+    mocks.prisma.smsAuditItem.updateMany.mockResolvedValueOnce({ count: 1 });
+    mocks.prisma.transaction.create.mockResolvedValueOnce({
+      id: 'tx_opt_1',
+      userId: 'user_1',
+      categoryId: 'cat_food',
+      accountId: 'acc_1',
+      amount: 2450,
+    });
+    mocks.prisma.account.update.mockResolvedValueOnce({ id: 'acc_1', balance: 47550 });
+    mocks.prisma.smsAuditItem.update.mockResolvedValueOnce({
+      id: 'sms_opt_1',
+      status: SmsAuditStatus.APPROVED,
+      postedTransactionId: 'tx_opt_1',
+    });
+
+    await smsAuditService.approveSmsAuditItem(
+      'user_1',
+      'sms_opt_1',
+      { categoryId: 'cat_food' },
+      { requestId: 'req_opt_1' },
+    );
+
+    expect(mocks.prisma.$transaction).toHaveBeenCalledWith(
+      expect.any(Function),
+      { maxWait: 10000, timeout: 20000 },
+    );
+    expect(mocks.prisma.transaction.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          userId: 'user_1',
+          categoryId: 'cat_food',
+          accountId: 'acc_1',
+        }),
+      }),
+    );
+
+    // Invalid category fails before opening write transaction
+    vi.clearAllMocks();
+    mocks.prisma.smsAuditItem.findUnique.mockResolvedValueOnce({
+      id: 'sms_opt_2',
+      userId: 'user_1',
+      status: SmsAuditStatus.PENDING,
+      title: 'Keells',
+      amount: 2450,
+      type: TransactionType.EXPENSE,
+      categoryId: 'cat_missing',
+      accountId: null,
+      transactionDate: now,
+      notes: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mocks.prisma.category.findUnique.mockResolvedValueOnce(null);
+
+    await expect(
+      smsAuditService.approveSmsAuditItem('user_1', 'sms_opt_2', {}, { requestId: 'req_opt_2' }),
+    ).rejects.toMatchObject({ statusCode: 400, code: 'BAD_REQUEST' });
+    expect(mocks.prisma.$transaction).not.toHaveBeenCalled();
+  });
 });
