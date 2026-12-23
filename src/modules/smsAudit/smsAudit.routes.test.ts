@@ -1,4 +1,5 @@
 import Fastify from 'fastify';
+import { Prisma } from '@prisma/client';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { authenticate } from '../../middleware/authenticate';
 import { conflict, errorHandler } from '../../utils/errors';
@@ -132,6 +133,94 @@ describe('smsAudit routes', () => {
     });
 
     expect(res.statusCode).toBe(409);
+    await app.close();
+  });
+
+  it('serializes 200 approve response with Prisma Decimal/Date and nullable account', async () => {
+    const app = await buildTestApp();
+    const now = new Date('2026-12-23T10:00:00.000Z');
+    const cat = {
+      id: validCuid,
+      userId: 'user_1',
+      name: 'Food',
+      color: '#059669',
+      icon: 'utensils',
+      isDefault: true,
+    };
+    const txId = 'c223456789012345678901234';
+    mocks.approveSmsAuditItem.mockResolvedValue({
+      item: {
+        id: validCuid,
+        userId: 'user_1',
+        sender: 'BOC',
+        rawMessage: 'Spent LKR 2450 at Keells',
+        receivedAt: now,
+        dedupeHash: 'hash_1',
+        deviceMessageId: null,
+        status: 'APPROVED',
+        parseSource: 'ALGORITHM',
+        confidence: new Prisma.Decimal(0.95),
+        title: 'Keells',
+        amount: new Prisma.Decimal(2450),
+        type: 'EXPENSE',
+        categoryId: validCuid,
+        accountId: null,
+        transactionDate: now,
+        notes: 'Ref: 123',
+        merchant: 'Keells',
+        bankReference: '123',
+        currency: 'LKR',
+        postedTransactionId: txId,
+        reviewedAt: now,
+        rejectionReason: null,
+        createdAt: now,
+        updatedAt: now,
+        category: cat,
+        account: null,
+        postedTransaction: {
+          id: txId,
+          userId: 'user_1',
+          categoryId: validCuid,
+          accountId: null,
+          title: 'Keells',
+          amount: new Prisma.Decimal(2450),
+          type: 'EXPENSE',
+          date: now,
+          notes: 'Ref: 123',
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+      transaction: {
+        id: txId,
+        userId: 'user_1',
+        categoryId: validCuid,
+        accountId: null,
+        title: 'Keells',
+        amount: new Prisma.Decimal(2450),
+        type: 'EXPENSE',
+        date: now,
+        notes: 'Ref: 123',
+        createdAt: now,
+        updatedAt: now,
+        account: null,
+        category: cat,
+        tags: [],
+      },
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/sms-audit/${validCuid}/approve`,
+      headers: { authorization: 'Bearer token' },
+      payload: { categoryId: validCuid, accountId: null },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      item: { id: validCuid, status: 'APPROVED', amount: 2450, confidence: 0.95, account: null },
+      transaction: { id: txId, amount: 2450, account: null },
+    });
     await app.close();
   });
 });
