@@ -19,6 +19,7 @@ export const createLoanSchema = z.object({
   categoryId: z.string().cuid().optional(),
   recordDisbursement: z.boolean().default(false),
   notes: z.string().max(500).optional(),
+  brandKey: z.string().trim().max(64).nullable().optional(),
 });
 
 export const updateLoanSchema = z.object({
@@ -28,6 +29,7 @@ export const updateLoanSchema = z.object({
   notes: z.string().max(500).nullable().optional(),
   status: z.nativeEnum(LoanStatus).optional(),
   accountId: z.string().cuid().nullable().optional(),
+  brandKey: z.string().trim().max(64).nullable().optional(),
 });
 
 export const recordLoanPaymentSchema = z.object({

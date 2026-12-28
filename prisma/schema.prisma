@@ -55,6 +55,7 @@ model Account {
   name                  String
   type                  AccountType            @default(CASH)
   balance               Decimal                @db.Decimal(16, 2) @default(0)
+  brandKey              String?
   createdAt             DateTime               @default(now())
   updatedAt             DateTime               @updatedAt
 
@@ -111,6 +112,7 @@ model Transaction {
   smsAuditItem SmsAuditItem?
   date       DateTime
   notes      String?
+  brandKey   String?
   createdAt  DateTime        @default(now())
   updatedAt  DateTime        @updatedAt
 
@@ -218,6 +220,7 @@ model RecurringTransaction {
   nextDate        DateTime
   isActive        Boolean           @default(true)
   notes           String?
+  brandKey        String?
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
   executions      RecurringExecution[]
@@ -384,6 +387,7 @@ model Loan {
   nextDueDate         DateTime?
   status              LoanStatus       @default(ACTIVE)
   notes               String?
+  brandKey            String?
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
 
@@ -448,6 +452,7 @@ model FixedDeposit {
   status                 FdStatus               @default(ACTIVE)
   closedAt               DateTime?
   notes                  String?
+  brandKey               String?
   createdAt              DateTime               @default(now())
   updatedAt              DateTime               @updatedAt
 
@@ -493,6 +498,8 @@ model SmsAuditItem {
   merchant            String?
   bankReference       String?
   currency            String          @default("LKR")
+  brandKey            String?
+  senderBrandKey      String?
 
   postedTransactionId String?         @unique
   postedTransaction   Transaction?    @relation(fields: [postedTransactionId], references: [id], onDelete: SetNull)

@@ -7,6 +7,7 @@ import {
 } from '@prisma/client';
 import { prisma } from '../../config/db';
 import { badRequest, conflict, notFound } from '../../utils/errors';
+import { matchBankFromSmsSender, matchBrandFromText, normalizeBrandKey } from '../../utils/brandMatcher';
 import { RequestMetadata } from '../../utils/requestContext';
 import { createAuditLog } from '../audit/audit.service';
 import { createNotification } from '../notifications/notifications.service';
@@ -92,6 +93,11 @@ export const ingestSms = async (
     };
   }
 
+  const senderBrandKey = matchBankFromSmsSender(data.sender);
+  const merchantBrandKey = matchBrandFromText(
+    [parsed.merchant, parsed.title].filter(Boolean).join(' '),
+  );
+
   const shouldAutoPost =
     Boolean(data.autoPost) &&
     parsed.isKnownSender &&
@@ -117,6 +123,7 @@ export const ingestSms = async (
           type: parsed.type,
           date: txDate,
           notes,
+          ...(merchantBrandKey ? { brandKey: merchantBrandKey } : {}),
         };
 
         const createdTx = await tx.transaction.create({
@@ -158,6 +165,8 @@ export const ingestSms = async (
             bankReference: parsed.bankReference,
             currency: parsed.currency,
             notes,
+            ...(merchantBrandKey ? { brandKey: merchantBrandKey } : {}),
+            ...(senderBrandKey ? { senderBrandKey } : {}),
           },
           include: smsAuditInclude,
         });
@@ -235,6 +244,8 @@ export const ingestSms = async (
           bankReference: parsed.bankReference,
           currency: parsed.currency,
           notes: parsed.bankReference ? `Ref: ${parsed.bankReference}` : undefined,
+          ...(merchantBrandKey ? { brandKey: merchantBrandKey } : {}),
+          ...(senderBrandKey ? { senderBrandKey } : {}),
         },
         include: smsAuditInclude,
       });
@@ -473,6 +484,7 @@ export const updateSmsAuditItem = async (
     if (data.type !== undefined) updateData.type = data.type;
     if (data.notes !== undefined) updateData.notes = data.notes;
     if (data.merchant !== undefined) updateData.merchant = data.merchant;
+    if (data.brandKey !== undefined) updateData.brandKey = normalizeBrandKey(data.brandKey);
     if (data.transactionDate !== undefined) {
       updateData.transactionDate = new Date(data.transactionDate);
     }
@@ -535,6 +547,10 @@ export const approveSmsAuditItem = async (
     ? new Date(data.transactionDate)
     : item.transactionDate;
   const notes = data.notes !== undefined ? data.notes : item.notes;
+  const resolvedBrandKey =
+    data.brandKey !== undefined
+      ? normalizeBrandKey(data.brandKey)
+      : item.brandKey ?? matchBrandFromText([item.merchant, title].filter(Boolean).join(' '));
 
   if (!categoryId) {
     throw badRequest('categoryId is required to approve an SMS transaction');
@@ -596,6 +612,7 @@ export const approveSmsAuditItem = async (
         accountId: accountId ?? null,
         transactionDate,
         notes,
+        ...(data.brandKey !== undefined ? { brandKey: resolvedBrandKey } : {}),
       },
     });
 
@@ -612,6 +629,7 @@ export const approveSmsAuditItem = async (
       type,
       date: transactionDate,
       notes: txNotes,
+      ...(resolvedBrandKey ? { brandKey: resolvedBrandKey } : {}),
     };
     if (uniqueTagIds.length > 0) {
       txData.tags = { connect: uniqueTagIds.map((tagId) => ({ id: tagId })) };

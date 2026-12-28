@@ -19,6 +19,7 @@ export const createFixedDepositSchema = z.object({
   penaltyRate: z.number().min(0).max(50).optional(),
   autoRenew: z.boolean().default(false),
   notes: z.string().max(500).optional(),
+  brandKey: z.string().trim().max(64).nullable().optional(),
 });
 
 export const updateFixedDepositSchema = z
@@ -32,6 +33,7 @@ export const updateFixedDepositSchema = z
     penaltyRate: z.number().min(0).max(50).nullable().optional(),
     autoRenew: z.boolean().optional(),
     notes: z.string().max(500).nullable().optional(),
+    brandKey: z.string().trim().max(64).nullable().optional(),
     principalAmount: z
       .undefined({ error: 'principalAmount is immutable and cannot be updated' })
       .optional(),

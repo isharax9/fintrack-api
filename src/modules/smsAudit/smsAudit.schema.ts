@@ -35,6 +35,7 @@ export const updateSmsAuditSchema = z.object({
   transactionDate: dateSchema.optional(),
   notes: z.string().max(500).nullable().optional(),
   merchant: z.string().max(120).nullable().optional(),
+  brandKey: z.string().trim().max(64).nullable().optional(),
 });
 
 export const approveSmsAuditSchema = z.object({
@@ -46,6 +47,7 @@ export const approveSmsAuditSchema = z.object({
   transactionDate: dateSchema.optional(),
   notes: z.string().max(500).nullable().optional(),
   tagIds: z.array(z.string().cuid()).optional(),
+  brandKey: z.string().trim().max(64).nullable().optional(),
 });
 
 export const rejectSmsAuditSchema = z.object({

@@ -21,6 +21,7 @@ export const createRecurringSchema = z.object({
     .transform((val) => (val.includes('T') ? val : `${val}T00:00:00.000Z`))
     .pipe(z.string().datetime()),
   notes: z.string().optional(),
+  brandKey: z.string().trim().max(64).nullable().optional(),
   isActive: z.boolean().optional().default(true),
 });
 

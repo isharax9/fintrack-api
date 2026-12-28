@@ -5,6 +5,7 @@ import { Prisma } from '@prisma/client';
 import { createAuditLog } from '../audit/audit.service';
 import { RequestMetadata } from '../../utils/requestContext';
 import { badRequest, notFound } from '../../utils/errors';
+import { normalizeBrandKey, resolveExplicitOrInferredBrandKey } from '../../utils/brandMatcher';
 import { addDays } from 'date-fns';
 import {
   parseBankSmsWithGemini,
@@ -145,6 +146,10 @@ export const createTransaction = async (userId: string, data: CreateTransactionI
 
   return prisma.$transaction(async (tx) => {
     // 1. Create transaction with optional tags
+    const resolvedBrandKey = resolveExplicitOrInferredBrandKey(
+      data.brandKey,
+      [data.title, data.notes].filter(Boolean).join(' '),
+    );
     const _data: Prisma.TransactionCreateInput = {
       user: { connect: { id: userId } },
       category: { connect: { id: data.categoryId } },
@@ -153,6 +158,7 @@ export const createTransaction = async (userId: string, data: CreateTransactionI
       type: data.type,
       date: new Date(data.date),
       notes: data.notes,
+      ...(resolvedBrandKey !== null ? { brandKey: resolvedBrandKey } : data.brandKey === null ? { brandKey: null } : {}),
     };
 
     if (data.accountId) {
@@ -245,6 +251,7 @@ export const updateTransaction = async (userId: string, id: string, data: Update
       type: data.type,
       date: data.date ? new Date(data.date) : undefined,
       notes: data.notes,
+      ...(data.brandKey !== undefined ? { brandKey: normalizeBrandKey(data.brandKey) } : {}),
     };
     
     if (data.categoryId) _updateData.category = { connect: { id: data.categoryId } };

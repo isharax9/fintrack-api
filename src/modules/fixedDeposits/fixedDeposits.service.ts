@@ -2,6 +2,7 @@ import { FdStatus, Prisma, TransactionType } from '@prisma/client';
 import { addDays } from 'date-fns';
 import { prisma } from '../../config/db';
 import { badRequest, conflict, notFound } from '../../utils/errors';
+import { normalizeBrandKey, resolveExplicitOrInferredBrandKey } from '../../utils/brandMatcher';
 import { RequestMetadata } from '../../utils/requestContext';
 import { createAuditLog } from '../audit/audit.service';
 import {
@@ -165,6 +166,12 @@ export const createFixedDeposit = async (
     tenureMonths: data.tenureMonths,
   });
 
+  const resolvedBrandKey = resolveExplicitOrInferredBrandKey(
+    data.brandKey,
+    data.institution,
+    ['LK_BANK', 'WALLET_CARD'],
+  );
+
   return prisma.$transaction(async (tx) => {
     const fd = await tx.fixedDeposit.create({
       data: {
@@ -183,6 +190,7 @@ export const createFixedDeposit = async (
         autoRenew: data.autoRenew,
         status: FdStatus.ACTIVE,
         notes: data.notes,
+        ...(resolvedBrandKey !== null ? { brandKey: resolvedBrandKey } : data.brandKey === null ? { brandKey: null } : {}),
       },
       include: { account: true },
     });
@@ -291,6 +299,7 @@ export const updateFixedDeposit = async (
   if (data.penaltyRate !== undefined) updateData.penaltyRate = data.penaltyRate;
   if (data.autoRenew !== undefined) updateData.autoRenew = data.autoRenew;
   if (data.notes !== undefined) updateData.notes = data.notes;
+  if (data.brandKey !== undefined) updateData.brandKey = normalizeBrandKey(data.brandKey);
 
   if (termChanged && existing.status === FdStatus.ACTIVE) {
     updateData.interestRateAnnual = nextRate;

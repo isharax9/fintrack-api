@@ -14,6 +14,7 @@ export const createTransactionSchema = z.object({
   notes: z.string().optional(),
   accountId: z.string().cuid().optional(),
   tagIds: z.array(z.string().cuid()).optional(),
+  brandKey: z.string().trim().max(64).nullable().optional(),
 });
 
 export const updateTransactionSchema = createTransactionSchema.partial().extend({

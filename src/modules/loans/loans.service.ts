@@ -2,6 +2,7 @@ import { LoanStatus, LoanType, Prisma, TransactionType } from '@prisma/client';
 import { addMonthsUtc } from '../../utils/date';
 import { prisma } from '../../config/db';
 import { badRequest, conflict, notFound } from '../../utils/errors';
+import { normalizeBrandKey, resolveExplicitOrInferredBrandKey } from '../../utils/brandMatcher';
 import { RequestMetadata } from '../../utils/requestContext';
 import { createAuditLog } from '../audit/audit.service';
 import {
@@ -121,6 +122,12 @@ export const createLoan = async (
   const startDate = new Date(data.startDate);
   const nextDueDate = data.nextDueDate ? new Date(data.nextDueDate) : addMonthsUtc(startDate, 1);
 
+  const resolvedBrandKey = resolveExplicitOrInferredBrandKey(
+    data.brandKey,
+    [data.counterparty, data.name].filter(Boolean).join(' '),
+    ['LK_BANK', 'WALLET_CARD'],
+  );
+
   return prisma.$transaction(async (tx) => {
     const loan = await tx.loan.create({
       data: {
@@ -139,6 +146,7 @@ export const createLoan = async (
         nextDueDate,
         status: LoanStatus.ACTIVE,
         notes: data.notes,
+        ...(resolvedBrandKey !== null ? { brandKey: resolvedBrandKey } : data.brandKey === null ? { brandKey: null } : {}),
       },
       include: {
         account: true,
@@ -253,6 +261,7 @@ export const updateLoan = async (
     if (data.counterparty !== undefined) updateData.counterparty = data.counterparty;
     if (data.notes !== undefined) updateData.notes = data.notes;
     if (data.status !== undefined) updateData.status = data.status;
+    if (data.brandKey !== undefined) updateData.brandKey = normalizeBrandKey(data.brandKey);
     if (data.nextDueDate !== undefined) {
       updateData.nextDueDate = data.nextDueDate ? new Date(data.nextDueDate) : null;
     }

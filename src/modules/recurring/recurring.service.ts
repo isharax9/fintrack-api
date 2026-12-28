@@ -6,6 +6,7 @@ import { createAuditLog } from '../audit/audit.service';
 import { createNotification } from '../notifications/notifications.service';
 import { CreateRecurringInput, RecurringExecutionQuery, RecurringQuery, UpdateRecurringInput } from './recurring.schema';
 import { addDays, addMonths, addWeeks, addYears } from 'date-fns';
+import { normalizeBrandKey, resolveExplicitOrInferredBrandKey } from '../../utils/brandMatcher';
 
 const assertOwnedAccount = async (userId: string, accountId: string) => {
   const account = await prisma.account.findFirst({ where: { id: accountId, userId } });
@@ -91,6 +92,7 @@ const executeRecurringRecord = async (
           type: recurring.type,
           notes: recurring.notes,
           date: now,
+          ...(recurring.brandKey ? { brandKey: recurring.brandKey } : {}),
         },
       });
 
@@ -182,6 +184,10 @@ export const createRecurring = async (userId: string, data: CreateRecurringInput
   await assertOwnedAccount(userId, data.accountId);
   await assertOwnedCategory(userId, data.categoryId);
 
+  const resolvedBrandKey = resolveExplicitOrInferredBrandKey(
+    data.brandKey,
+    [data.title, data.notes].filter(Boolean).join(' '),
+  );
   return prisma.$transaction(async (tx) => {
     const recurring = await tx.recurringTransaction.create({
       data: {
@@ -195,6 +201,7 @@ export const createRecurring = async (userId: string, data: CreateRecurringInput
         nextDate: new Date(data.nextDate),
         notes: data.notes,
         isActive: data.isActive,
+        ...(resolvedBrandKey !== null ? { brandKey: resolvedBrandKey } : data.brandKey === null ? { brandKey: null } : {}),
       },
       include: { account: true, category: true },
     });
@@ -250,6 +257,7 @@ export const updateRecurring = async (userId: string, id: string, data: UpdateRe
         nextDate: data.nextDate ? new Date(data.nextDate) : undefined,
         notes: data.notes,
         isActive: data.isActive,
+        ...(data.brandKey !== undefined ? { brandKey: normalizeBrandKey(data.brandKey) } : {}),
       },
       include: { account: true, category: true },
     });
