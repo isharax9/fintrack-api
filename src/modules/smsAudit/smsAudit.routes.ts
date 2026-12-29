@@ -11,6 +11,7 @@ import {
   messageResponse,
   rejectSmsAuditBody,
   smsAuditApproveResponse,
+  smsAuditCountsResponse,
   smsAuditItemResponse,
   smsAuditListResponse,
   smsAuditQuery,
@@ -53,6 +54,16 @@ export default async function smsAuditRoutes(fastify: FastifyInstance) {
       response: { 200: smsAuditListResponse, 400: errorResponse, 401: errorResponse },
     },
     handler: smsAuditController.list,
+  });
+
+  fastify.get('/counts', {
+    schema: {
+      tags: ['SMS Audit'],
+      summary: 'Get lightweight SMS audit status counts without fetching items',
+      security: bearerAuth,
+      response: { 200: smsAuditCountsResponse, 401: errorResponse },
+    },
+    handler: smsAuditController.counts,
   });
 
   fastify.get('/:id', {

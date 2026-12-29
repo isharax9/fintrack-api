@@ -184,6 +184,7 @@ export const accountResponse = {
     name: { type: 'string' },
     type: { type: 'string', enum: ['BANK', 'CASH', 'CREDIT', 'WALLET'] },
     balance: money,
+    brandKey: nullableString,
     createdAt: dateTime,
     updatedAt: dateTime,
   },
@@ -225,6 +226,7 @@ export const transactionResponse = {
     type: { type: 'string', enum: ['INCOME', 'EXPENSE'] },
     date: dateTime,
     notes: nullableString,
+    brandKey: nullableString,
     createdAt: dateTime,
     updatedAt: dateTime,
     account: { ...accountResponse, nullable: true },
@@ -852,6 +854,7 @@ export const loanResponse = {
     nextDueDate: { ...dateTime, nullable: true },
     status: { type: 'string', enum: ['ACTIVE', 'PAID_OFF', 'OVERDUE', 'CANCELLED'] },
     notes: nullableString,
+    brandKey: nullableString,
     createdAt: dateTime,
     updatedAt: dateTime,
     account: { ...accountResponse, nullable: true },
@@ -1038,6 +1041,7 @@ export const fixedDepositResponse = {
     status: { type: 'string', enum: ['ACTIVE', 'MATURED', 'WITHDRAWN_EARLY', 'CLOSED'] },
     closedAt: { ...dateTime, nullable: true },
     notes: nullableString,
+    brandKey: nullableString,
     createdAt: dateTime,
     updatedAt: dateTime,
     account: { ...accountResponse, nullable: true },
@@ -1191,6 +1195,8 @@ export const smsAuditItemResponse = {
     merchant: nullableString,
     bankReference: nullableString,
     currency: { type: 'string' },
+    brandKey: nullableString,
+    senderBrandKey: nullableString,
     postedTransactionId: { ...id, nullable: true },
     reviewedAt: { ...dateTime, nullable: true },
     rejectionReason: nullableString,
@@ -1362,4 +1368,78 @@ export const smsAuditRejectResponse = {
     item: smsAuditItemResponse,
   },
   required: ['item'],
+};
+
+export const smsAuditCountsResponse = {
+  type: 'object',
+  properties: {
+    pending: { type: 'integer' },
+    approved: { type: 'integer' },
+    edited: { type: 'integer' },
+    rejected: { type: 'integer' },
+    total: { type: 'integer' },
+  },
+  required: ['pending', 'approved', 'edited', 'rejected', 'total'],
+};
+
+// ─── Bootstrap Sync ───────────────────────────────────────────────────────────
+
+export const syncBootstrapQuery = {
+  type: 'object',
+  properties: {
+    month: { type: 'integer', minimum: 1, maximum: 12 },
+    year: { type: 'integer', minimum: 2000, maximum: 2100 },
+    transactionLimit: { type: 'integer', minimum: 1, maximum: 200, default: 100 },
+  },
+};
+
+export const syncBootstrapBudgetGoalResponse = {
+  type: 'object',
+  properties: {
+    ...budgetGoalResponse.properties,
+    spent: money,
+  },
+  required: [...budgetGoalResponse.required, 'spent'],
+};
+
+export const syncBootstrapResponse = {
+  type: 'object',
+  properties: {
+    user: userResponse,
+    categories: { type: 'array', items: categoryResponse },
+    tags: { type: 'array', items: tagResponse },
+    accounts: { type: 'array', items: accountResponse },
+    transactions: { type: 'array', items: transactionResponse },
+    budgetGoals: { type: 'array', items: syncBootstrapBudgetGoalResponse },
+    loans: {
+      type: 'object',
+      properties: {
+        data: { type: 'array', items: loanResponse },
+        summary: loanListResponse.properties.summary,
+      },
+      required: ['data', 'summary'],
+    },
+    fixedDeposits: {
+      type: 'object',
+      properties: {
+        data: { type: 'array', items: fixedDepositResponse },
+        summary: fixedDepositListResponse.properties.summary,
+      },
+      required: ['data', 'summary'],
+    },
+    smsAuditCounts: smsAuditCountsResponse,
+    serverTime: dateTime,
+  },
+  required: [
+    'user',
+    'categories',
+    'tags',
+    'accounts',
+    'transactions',
+    'budgetGoals',
+    'loans',
+    'fixedDeposits',
+    'smsAuditCounts',
+    'serverTime',
+  ],
 };

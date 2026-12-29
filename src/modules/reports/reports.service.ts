@@ -161,21 +161,67 @@ export const getTrend = async (userId: string) => {
 
 export const getSafeToSpend = async (userId: string) => {
   const now = new Date();
+  // Use UTC month/year to match Heroku (UTC) and avoid timezone drift between localhost and production.
+  const currentMonthNum = now.getUTCMonth() + 1;
+  const currentYearNum = now.getUTCFullYear();
+  const { startDate: startOfMonthDate, endDate: endOfMonthDate } = getMonthDateRangeUTC(
+    currentYearNum,
+    currentMonthNum,
+  );
 
-  // 1. User preferences & payday configuration
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: {
-      id: true,
-      name: true,
-      email: true,
-      currency: true,
-      paydayDay: true,
-      paydayAmount: true,
-      householdEnabled: true,
-      householdName: true,
-    },
-  });
+  // Parallelize all independent database reads in a single round-trip batch
+  const [
+    user,
+    accounts,
+    recurringIncomes,
+    recurringExpenses,
+    budgetGoals,
+    currentMonthExpenses,
+    savingsGoals,
+  ] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        currency: true,
+        paydayDay: true,
+        paydayAmount: true,
+        householdEnabled: true,
+        householdName: true,
+      },
+    }),
+    prisma.account.findMany({
+      where: { userId },
+    }),
+    prisma.recurringTransaction.findMany({
+      where: { userId, isActive: true, type: TransactionType.INCOME },
+      orderBy: { nextDate: 'asc' },
+    }),
+    prisma.recurringTransaction.findMany({
+      where: { userId, isActive: true, type: TransactionType.EXPENSE },
+      include: { category: true, account: true },
+      orderBy: { nextDate: 'asc' },
+    }),
+    prisma.budgetGoal.findMany({
+      where: { userId, month: currentMonthNum, year: currentYearNum },
+      include: { category: true },
+    }),
+    prisma.transaction.groupBy({
+      by: ['categoryId'],
+      where: {
+        userId,
+        type: TransactionType.EXPENSE,
+        date: { gte: startOfMonthDate, lte: endOfMonthDate },
+      },
+      _sum: { amount: true },
+    }),
+    prisma.savingsGoal.findMany({
+      where: { userId },
+    }),
+  ]);
+
   if (!user) throw notFound('User not found');
 
   const currency = user.currency || 'USD';
@@ -183,20 +229,12 @@ export const getSafeToSpend = async (userId: string) => {
   let expectedPaydayAmount = user.paydayAmount ? Number(user.paydayAmount) : 0;
 
   // 2. Liquid cash
-  const accounts = await prisma.account.findMany({
-    where: { userId },
-  });
   const liquidAccounts = accounts.filter((a) => ['BANK', 'CASH', 'WALLET'].includes(a.type));
   const currentCash = liquidAccounts.length > 0
     ? liquidAccounts.reduce((sum, a) => sum + Number(a.balance), 0)
     : accounts.reduce((sum, a) => sum + Math.max(0, Number(a.balance)), 0);
 
   // 3. Next payday date calculation
-  const recurringIncomes = await prisma.recurringTransaction.findMany({
-    where: { userId, isActive: true, type: TransactionType.INCOME },
-    orderBy: { nextDate: 'asc' },
-  });
-
   let nextPaydayDate: Date;
   const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
 
@@ -246,12 +284,6 @@ export const getSafeToSpend = async (userId: string) => {
   const daysUntilPayday = Math.max(1, daysDiff);
 
   // 4. Bills before next salary (Recurring Expenses)
-  const recurringExpenses = await prisma.recurringTransaction.findMany({
-    where: { userId, isActive: true, type: TransactionType.EXPENSE },
-    include: { category: true, account: true },
-    orderBy: { nextDate: 'asc' },
-  });
-
   const endOfPayday = new Date(nextPaydayDate);
   endOfPayday.setUTCHours(23, 59, 59, 999);
 
@@ -274,26 +306,6 @@ export const getSafeToSpend = async (userId: string) => {
   const billsBeforeSalary = upcomingBills.reduce((sum, b) => sum + b.amount, 0);
 
   // 5. Budget commitments (Envelopes)
-  // Use UTC month/year to match Heroku (UTC) and avoid timezone drift between localhost and production.
-  const currentMonthNum = now.getUTCMonth() + 1;
-  const currentYearNum = now.getUTCFullYear();
-  const { startDate: startOfMonthDate, endDate: endOfMonthDate } = getMonthDateRangeUTC(currentYearNum, currentMonthNum);
-
-  const budgetGoals = await prisma.budgetGoal.findMany({
-    where: { userId, month: currentMonthNum, year: currentYearNum },
-    include: { category: true },
-  });
-
-  const currentMonthExpenses = await prisma.transaction.groupBy({
-    by: ['categoryId'],
-    where: {
-      userId,
-      type: TransactionType.EXPENSE,
-      date: { gte: startOfMonthDate, lte: endOfMonthDate },
-    },
-    _sum: { amount: true },
-  });
-
   const spentByCategory = new Map<string, number>();
   currentMonthExpenses.forEach((e) => {
     spentByCategory.set(e.categoryId, Number(e._sum.amount || 0));
@@ -317,10 +329,6 @@ export const getSafeToSpend = async (userId: string) => {
   });
 
   // 6. Savings Sinking Funds
-  const savingsGoals = await prisma.savingsGoal.findMany({
-    where: { userId },
-  });
-
   let savingsCommitment = 0;
   const sinkingFunds = savingsGoals.map((goal) => {
     const target = goal.targetAmount ? Number(goal.targetAmount) : 0;

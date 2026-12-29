@@ -128,21 +128,22 @@ export const listTransactions = async (userId: string, query: TransactionQuery) 
 };
 
 export const createTransaction = async (userId: string, data: CreateTransactionInput, metadata: RequestMetadata) => {
-  const category = await prisma.category.findUnique({ where: { id: data.categoryId } });
+  const uniqueTagIds = data.tagIds && data.tagIds.length > 0 ? [...new Set(data.tagIds)] : [];
+
+  const [category, account, tags] = await Promise.all([
+    prisma.category.findUnique({ where: { id: data.categoryId } }),
+    data.accountId ? prisma.account.findUnique({ where: { id: data.accountId } }) : Promise.resolve(null),
+    uniqueTagIds.length > 0
+      ? prisma.tag.findMany({
+          where: { id: { in: uniqueTagIds }, userId },
+          select: { id: true },
+        })
+      : Promise.resolve([]),
+  ]);
+
   if (!category || category.userId !== userId) throw badRequest('Invalid category');
-
-  if (data.accountId) {
-    const account = await prisma.account.findUnique({ where: { id: data.accountId } });
-    if (!account || account.userId !== userId) throw badRequest('Invalid account');
-  }
-
-  if (data.tagIds && data.tagIds.length > 0) {
-    const tags = await prisma.tag.findMany({
-      where: { id: { in: data.tagIds }, userId },
-      select: { id: true },
-    });
-    if (tags.length !== new Set(data.tagIds).size) throw badRequest('Invalid tag');
-  }
+  if (data.accountId && (!account || account.userId !== userId)) throw badRequest('Invalid account');
+  if (uniqueTagIds.length > 0 && tags.length !== uniqueTagIds.length) throw badRequest('Invalid tag');
 
   return prisma.$transaction(async (tx) => {
     // 1. Create transaction with optional tags
@@ -214,25 +215,23 @@ export const getTransaction = async (userId: string, id: string) => {
 };
 
 export const updateTransaction = async (userId: string, id: string, data: UpdateTransactionInput, metadata: RequestMetadata) => {
-  const original = await getTransaction(userId, id);
+  const uniqueTagIds = data.tagIds && data.tagIds.length > 0 ? [...new Set(data.tagIds)] : [];
 
-  if (data.categoryId) {
-    const category = await prisma.category.findUnique({ where: { id: data.categoryId } });
-    if (!category || category.userId !== userId) throw badRequest('Invalid category');
-  }
+  const [original, category, account, tags] = await Promise.all([
+    getTransaction(userId, id),
+    data.categoryId ? prisma.category.findUnique({ where: { id: data.categoryId } }) : Promise.resolve(null),
+    data.accountId ? prisma.account.findUnique({ where: { id: data.accountId } }) : Promise.resolve(null),
+    uniqueTagIds.length > 0
+      ? prisma.tag.findMany({
+          where: { id: { in: uniqueTagIds }, userId },
+          select: { id: true },
+        })
+      : Promise.resolve([]),
+  ]);
 
-  if (data.accountId) {
-    const account = await prisma.account.findUnique({ where: { id: data.accountId } });
-    if (!account || account.userId !== userId) throw badRequest('Invalid account');
-  }
-
-  if (data.tagIds && data.tagIds.length > 0) {
-    const tags = await prisma.tag.findMany({
-      where: { id: { in: data.tagIds }, userId },
-      select: { id: true },
-    });
-    if (tags.length !== new Set(data.tagIds).size) throw badRequest('Invalid tag');
-  }
+  if (data.categoryId && (!category || category.userId !== userId)) throw badRequest('Invalid category');
+  if (data.accountId && (!account || account.userId !== userId)) throw badRequest('Invalid account');
+  if (uniqueTagIds.length > 0 && tags.length !== uniqueTagIds.length) throw badRequest('Invalid tag');
 
   return prisma.$transaction(async (tx) => {
     // 1. Reverse the effect on original account if needed
@@ -1739,6 +1738,12 @@ export const parseBankSmsOffline = (
   };
 };
 
+export type BankSmsParseContext = {
+  categories: Array<{ id: string; name: string; color: string; icon: string }>;
+  accounts: Array<{ id: string; name: string; type: string }>;
+  currency: string;
+};
+
 export const parseBankSms = async (
   userId: string,
   params: {
@@ -1746,6 +1751,7 @@ export const parseBankSms = async (
     rawMessage: string;
     receivedAt?: Date;
     accountId?: string;
+    context?: BankSmsParseContext;
   },
 ): Promise<
   | { isTransactional: false; reason: string }
@@ -1757,12 +1763,24 @@ export const parseBankSms = async (
   }
 
   const receivedAt = params.receivedAt ?? new Date();
-  const [categories, accounts, user] = await Promise.all([
-    prisma.category.findMany({ where: { userId } }),
-    prisma.account.findMany({ where: { userId } }),
-    prisma.user.findUnique({ where: { id: userId }, select: { currency: true } }),
-  ]);
-  const currency = user?.currency || 'LKR';
+  let categories: BankSmsParseContext['categories'];
+  let accounts: BankSmsParseContext['accounts'];
+  let currency: string;
+
+  if (params.context) {
+    categories = params.context.categories;
+    accounts = params.context.accounts;
+    currency = params.context.currency;
+  } else {
+    const [fetchedCategories, fetchedAccounts, user] = await Promise.all([
+      prisma.category.findMany({ where: { userId } }),
+      prisma.account.findMany({ where: { userId } }),
+      prisma.user.findUnique({ where: { id: userId }, select: { currency: true } }),
+    ]);
+    categories = fetchedCategories;
+    accounts = fetchedAccounts;
+    currency = user?.currency || 'LKR';
+  }
 
   const offline = parseBankSmsOffline(
     params.sender,

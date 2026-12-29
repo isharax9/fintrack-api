@@ -42,6 +42,15 @@ export const listLoans = async (userId: string, query: LoanQuery) => {
         userId,
         status: { in: [LoanStatus.ACTIVE, LoanStatus.OVERDUE] },
       },
+      select: {
+        id: true,
+        name: true,
+        counterparty: true,
+        type: true,
+        outstandingBalance: true,
+        emiAmount: true,
+        nextDueDate: true,
+      },
       orderBy: { nextDueDate: 'asc' },
     }),
   ]);
@@ -90,26 +99,21 @@ export const createLoan = async (
   data: CreateLoanInput,
   metadata: RequestMetadata,
 ) => {
-  if (data.accountId) {
-    const account = await prisma.account.findUnique({ where: { id: data.accountId } });
-    if (!account || account.userId !== userId) {
-      throw badRequest('Invalid account');
-    }
+  if (data.recordDisbursement && (!data.accountId || !data.categoryId)) {
+    throw badRequest('accountId and categoryId are required when recordDisbursement is true');
   }
 
-  if (data.recordDisbursement) {
-    if (!data.accountId || !data.categoryId) {
-      throw badRequest('accountId and categoryId are required when recordDisbursement is true');
-    }
-    const category = await prisma.category.findUnique({ where: { id: data.categoryId } });
-    if (!category || category.userId !== userId) {
-      throw badRequest('Invalid category');
-    }
-  } else if (data.categoryId) {
-    const category = await prisma.category.findUnique({ where: { id: data.categoryId } });
-    if (!category || category.userId !== userId) {
-      throw badRequest('Invalid category');
-    }
+  const [account, category] = await Promise.all([
+    data.accountId ? prisma.account.findUnique({ where: { id: data.accountId } }) : Promise.resolve(null),
+    data.categoryId ? prisma.category.findUnique({ where: { id: data.categoryId } }) : Promise.resolve(null),
+  ]);
+
+  if (data.accountId && (!account || account.userId !== userId)) {
+    throw badRequest('Invalid account');
+  }
+
+  if (data.categoryId && (!category || category.userId !== userId)) {
+    throw badRequest('Invalid category');
   }
 
   const emiAmount = calculateLoanEmi({

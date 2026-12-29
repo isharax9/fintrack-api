@@ -19,7 +19,7 @@ import {
   WithdrawFixedDepositInput,
 } from './fixedDeposits.schema';
 
-const enrichFixedDeposit = <
+export const enrichFixedDeposit = <
   T extends {
     principalAmount: Prisma.Decimal | number;
     interestRateAnnual: Prisma.Decimal | number;
@@ -51,21 +51,36 @@ const enrichFixedDeposit = <
 export const listFixedDeposits = async (userId: string, query: FixedDepositQuery) => {
   const now = new Date();
 
-  await prisma.fixedDeposit.updateMany({
-    where: {
-      userId,
-      status: FdStatus.ACTIVE,
-      maturityDate: { lte: now },
-    },
-    data: {
-      status: FdStatus.MATURED,
-    },
-  });
-
   const where: Prisma.FixedDepositWhereInput = { userId };
   if (query.status) where.status = query.status;
 
   const skip = (query.page - 1) * query.limit;
+
+  // Avoid an unconditional write lock on every GET read.
+  // Only transition ACTIVE -> MATURED when a status filter depends on it or when
+  // the parallel read reveals an ACTIVE FD whose maturityDate has passed.
+  if (query.status === FdStatus.ACTIVE || query.status === FdStatus.MATURED) {
+    const hasMaturedActive = await prisma.fixedDeposit.findFirst({
+      where: {
+        userId,
+        status: FdStatus.ACTIVE,
+        maturityDate: { lte: now },
+      },
+      select: { id: true },
+    });
+    if (hasMaturedActive) {
+      await prisma.fixedDeposit.updateMany({
+        where: {
+          userId,
+          status: FdStatus.ACTIVE,
+          maturityDate: { lte: now },
+        },
+        data: {
+          status: FdStatus.MATURED,
+        },
+      });
+    }
+  }
 
   const [rows, total, openFds] = await Promise.all([
     prisma.fixedDeposit.findMany({
@@ -83,6 +98,32 @@ export const listFixedDeposits = async (userId: string, query: FixedDepositQuery
       },
     }),
   ]);
+
+  // If unfiltered (or non-ACTIVE/MATURED filter), detect any newly matured ACTIVE FDs
+  // from the already-fetched openFds and only issue a DB write when needed.
+  const newlyMaturedIds = openFds
+    .filter((fd) => fd.status === FdStatus.ACTIVE && fd.maturityDate <= now)
+    .map((fd) => fd.id);
+
+  if (newlyMaturedIds.length > 0) {
+    await prisma.fixedDeposit.updateMany({
+      where: {
+        userId,
+        id: { in: newlyMaturedIds },
+        status: FdStatus.ACTIVE,
+      },
+      data: {
+        status: FdStatus.MATURED,
+      },
+    });
+    const maturedIdSet = new Set(newlyMaturedIds);
+    for (const fd of openFds) {
+      if (maturedIdSet.has(fd.id)) fd.status = FdStatus.MATURED;
+    }
+    for (const row of rows) {
+      if (maturedIdSet.has(row.id)) row.status = FdStatus.MATURED;
+    }
+  }
 
   const soonCutoff = addDays(now, 30);
   let totalPrincipalActive = 0;
@@ -135,26 +176,21 @@ export const createFixedDeposit = async (
   data: CreateFixedDepositInput,
   metadata: RequestMetadata,
 ) => {
-  if (data.accountId) {
-    const account = await prisma.account.findUnique({ where: { id: data.accountId } });
-    if (!account || account.userId !== userId) {
-      throw badRequest('Invalid account');
-    }
+  if (data.deductFromAccount && (!data.accountId || !data.categoryId)) {
+    throw badRequest('accountId and categoryId are required when deductFromAccount is true');
   }
 
-  if (data.deductFromAccount) {
-    if (!data.accountId || !data.categoryId) {
-      throw badRequest('accountId and categoryId are required when deductFromAccount is true');
-    }
-    const category = await prisma.category.findUnique({ where: { id: data.categoryId } });
-    if (!category || category.userId !== userId) {
-      throw badRequest('Invalid category');
-    }
-  } else if (data.categoryId) {
-    const category = await prisma.category.findUnique({ where: { id: data.categoryId } });
-    if (!category || category.userId !== userId) {
-      throw badRequest('Invalid category');
-    }
+  const [account, category] = await Promise.all([
+    data.accountId ? prisma.account.findUnique({ where: { id: data.accountId } }) : Promise.resolve(null),
+    data.categoryId ? prisma.category.findUnique({ where: { id: data.categoryId } }) : Promise.resolve(null),
+  ]);
+
+  if (data.accountId && (!account || account.userId !== userId)) {
+    throw badRequest('Invalid account');
+  }
+
+  if (data.categoryId && (!category || category.userId !== userId)) {
+    throw badRequest('Invalid category');
   }
 
   const startDate = new Date(data.startDate);

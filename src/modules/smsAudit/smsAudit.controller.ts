@@ -39,6 +39,12 @@ export const list = async (request: FastifyRequest, reply: FastifyReply) => {
   return reply.send(result);
 };
 
+export const counts = async (request: FastifyRequest, reply: FastifyReply) => {
+  const { userId } = getAuthContext(request);
+  const result = await smsAuditService.getSmsAuditCounts(userId);
+  return reply.send(result);
+};
+
 export const getOne = async (request: FastifyRequest, reply: FastifyReply) => {
   const { userId } = getAuthContext(request);
   const { id } = smsAuditParamsSchema.parse(request.params);

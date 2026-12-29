@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   prisma: {
     fixedDeposit: {
+      findFirst: vi.fn(),
       findMany: vi.fn(),
       count: vi.fn(),
       create: vi.fn(),
@@ -300,5 +301,34 @@ describe('fixedDeposits service', () => {
 
     expect(mocks.prisma.transaction.create).not.toHaveBeenCalled();
     expect(mocks.prisma.account.update).not.toHaveBeenCalled();
+  });
+
+  it('skips write-on-read updateMany in listFixedDeposits when no open FD has matured', async () => {
+    const fdService = await import('./fixedDeposits.service');
+    const futureMaturity = new Date(Date.now() + 180 * 24 * 60 * 60 * 1000);
+    const activeFd = {
+      id: 'fd_future',
+      userId: 'user_1',
+      institution: 'HNB',
+      principalAmount: 200000,
+      interestRateAnnual: 10,
+      compoundingFrequency: FdCompoundingFrequency.QUARTERLY,
+      tenureMonths: 12,
+      startDate: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000),
+      maturityDate: futureMaturity,
+      expectedMaturityAmount: 220762.58,
+      status: FdStatus.ACTIVE,
+      account: null,
+    };
+
+    mocks.prisma.fixedDeposit.findMany
+      .mockResolvedValueOnce([activeFd])
+      .mockResolvedValueOnce([activeFd]);
+    mocks.prisma.fixedDeposit.count.mockResolvedValueOnce(1);
+
+    const res = await fdService.listFixedDeposits('user_1', { page: 1, limit: 25 });
+
+    expect(res.data).toHaveLength(1);
+    expect(mocks.prisma.fixedDeposit.updateMany).not.toHaveBeenCalled();
   });
 });

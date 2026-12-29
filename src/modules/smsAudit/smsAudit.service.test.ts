@@ -15,9 +15,14 @@ const mocks = vi.hoisted(() => ({
     },
     account: {
       findUnique: vi.fn(),
+      findMany: vi.fn(),
       update: vi.fn(),
     },
     category: {
+      findUnique: vi.fn(),
+      findMany: vi.fn(),
+    },
+    user: {
       findUnique: vi.fn(),
     },
     tag: {
@@ -46,6 +51,10 @@ describe('smsAudit service', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.prisma.$transaction.mockImplementation(async (cb) => cb(mocks.prisma));
+    mocks.prisma.category.findMany.mockResolvedValue([]);
+    mocks.prisma.account.findMany.mockResolvedValue([]);
+    mocks.prisma.user.findUnique.mockResolvedValue({ currency: 'LKR' });
+    mocks.prisma.smsAuditItem.findMany.mockResolvedValue([]);
   });
 
   it('ignores OTP and non-transactional SMS without persisting', async () => {
@@ -197,9 +206,6 @@ describe('smsAudit service', () => {
       amount: 1000,
     };
 
-    mocks.prisma.smsAuditItem.findUnique
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce(createdItem);
     mocks.prisma.smsAuditItem.create.mockResolvedValue(createdItem);
 
     const res = await smsAuditService.ingestSmsBatch(
@@ -228,6 +234,80 @@ describe('smsAudit service', () => {
     expect(res.results[0].status).toBe('QUEUED');
     expect(res.results[1].status).toBe('DUPLICATE');
     expect(res.results[2].status).toBe('IGNORED');
+    // Hoisted lookups run once for the entire batch
+    expect(mocks.prisma.category.findMany).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.account.findMany).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.user.findUnique).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.smsAuditItem.findMany).toHaveBeenCalledTimes(1);
+    // At most one summary notification for the batch
+    expect(mocks.createNotification).toHaveBeenCalledTimes(1);
+    expect(mocks.createNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 'user_1',
+        type: 'SYSTEM',
+        entityType: 'SmsAuditBatch',
+      }),
+    );
+  });
+
+  it('returns lightweight status counts from a single groupBy query', async () => {
+    const smsAuditService = await import('./smsAudit.service');
+    mocks.prisma.smsAuditItem.groupBy.mockResolvedValue([
+      { status: SmsAuditStatus.PENDING, _count: { _all: 4 } },
+      { status: SmsAuditStatus.APPROVED, _count: { _all: 12 } },
+      { status: SmsAuditStatus.EDITED, _count: { _all: 3 } },
+      { status: SmsAuditStatus.REJECTED, _count: { _all: 1 } },
+    ]);
+
+    const counts = await smsAuditService.getSmsAuditCounts('user_1');
+    expect(counts).toEqual({
+      pending: 4,
+      approved: 12,
+      edited: 3,
+      rejected: 1,
+      total: 20,
+    });
+    expect(mocks.prisma.smsAuditItem.groupBy).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.smsAuditItem.findMany).not.toHaveBeenCalled();
+  });
+
+  it('emits only one summary notification when batch ingests multiple unique items', async () => {
+    const smsAuditService = await import('./smsAudit.service');
+
+    mocks.parseBankSms.mockImplementation(async (_userId, params) => ({
+      isTransactional: true,
+      isKnownSender: true,
+      title: params.rawMessage.includes('Keells') ? 'Keells' : 'Dialog',
+      amount: params.rawMessage.includes('Keells') ? 1500 : 2500,
+      type: 'EXPENSE',
+      categoryId: 'cat_food',
+      categoryName: 'Food',
+      date: '2026-10-12',
+      currency: 'LKR',
+      parseSource: 'ALGORITHM',
+      confidence: 0.95,
+    }));
+
+    let idCounter = 0;
+    mocks.prisma.smsAuditItem.create.mockImplementation(async ({ data }) => ({
+      id: `sms_b_${++idCounter}`,
+      ...data,
+    }));
+
+    const res = await smsAuditService.ingestSmsBatch(
+      'user_1',
+      [
+        { sender: 'COMBANK', rawMessage: 'Spent LKR 1,500 at Keells', receivedAt: '2026-10-12T10:01:00.000Z' },
+        { sender: 'COMBANK', rawMessage: 'Paid LKR 2,500 to Dialog', receivedAt: '2026-10-12T10:02:00.000Z' },
+      ],
+      { requestId: 'req_multi_batch' },
+    );
+
+    expect(res.results.map((r) => r.status)).toEqual(['QUEUED', 'QUEUED']);
+    expect(mocks.prisma.category.findMany).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.account.findMany).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.user.findUnique).toHaveBeenCalledTimes(1);
+    expect(mocks.createNotification).toHaveBeenCalledTimes(1);
   });
 
   it('approves PENDING item atomically creating Transaction + updating Account.balance + marking EDITED when overridden, and rejects double-approve with 409', async () => {
@@ -374,9 +454,6 @@ describe('smsAudit service', () => {
     });
 
     const created = { id: 'sms_norm_1', sender: 'COMBANK', amount: 4850 };
-    mocks.prisma.smsAuditItem.findUnique
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce(created);
     mocks.prisma.smsAuditItem.create.mockResolvedValue(created);
 
     const res = await smsAuditService.ingestSmsBatch(

@@ -11,7 +11,7 @@ import { matchBankFromSmsSender, matchBrandFromText, normalizeBrandKey } from '.
 import { RequestMetadata } from '../../utils/requestContext';
 import { createAuditLog } from '../audit/audit.service';
 import { createNotification } from '../notifications/notifications.service';
-import { parseBankSms } from '../transactions/transactions.service';
+import { BankSmsParseContext, parseBankSms } from '../transactions/transactions.service';
 import {
   ApproveSmsAuditInput,
   IngestSmsInput,
@@ -46,25 +46,60 @@ const smsAuditInclude = {
   postedTransaction: true,
 } satisfies Prisma.SmsAuditItemInclude;
 
+const BATCH_PARSE_CONCURRENCY = 5;
+
+const runWithConcurrency = async <T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> => {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const current = cursor++;
+      results[current] = await worker(items[current]);
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
+};
+
+type IngestSmsOptions = {
+  parseContext?: BankSmsParseContext;
+  skipAccountLookup?: boolean;
+  skipExistingLookup?: boolean;
+  skipNotification?: boolean;
+  precomputedReceivedAt?: Date;
+  precomputedDedupeHash?: string;
+  preParsed?: Awaited<ReturnType<typeof parseBankSms>>;
+};
+
 export const ingestSms = async (
   userId: string,
   data: IngestSmsInput,
   metadata: RequestMetadata,
+  options: IngestSmsOptions = {},
 ) => {
-  if (data.accountId) {
+  if (data.accountId && !options.skipAccountLookup) {
     const account = await prisma.account.findUnique({ where: { id: data.accountId } });
     if (!account || account.userId !== userId) {
       throw badRequest('Invalid account');
     }
   }
 
-  const receivedAt = data.receivedAt ? new Date(data.receivedAt) : new Date();
-  const parsed = await parseBankSms(userId, {
-    sender: data.sender,
-    rawMessage: data.rawMessage,
-    receivedAt,
-    accountId: data.accountId,
-  });
+  const receivedAt = options.precomputedReceivedAt ?? (data.receivedAt ? new Date(data.receivedAt) : new Date());
+  const parsed =
+    options.preParsed ??
+    (await parseBankSms(userId, {
+      sender: data.sender,
+      rawMessage: data.rawMessage,
+      receivedAt,
+      accountId: data.accountId,
+      context: options.parseContext,
+    }));
 
   if (!parsed.isTransactional) {
     return {
@@ -74,23 +109,27 @@ export const ingestSms = async (
     };
   }
 
-  const dedupeHash = computeSmsDedupeHash(userId, data.sender, data.rawMessage, receivedAt);
+  const dedupeHash =
+    options.precomputedDedupeHash ??
+    computeSmsDedupeHash(userId, data.sender, data.rawMessage, receivedAt);
 
-  const existing = await prisma.smsAuditItem.findUnique({
-    where: {
-      userId_dedupeHash: {
-        userId,
-        dedupeHash,
+  if (!options.skipExistingLookup) {
+    const existing = await prisma.smsAuditItem.findUnique({
+      where: {
+        userId_dedupeHash: {
+          userId,
+          dedupeHash,
+        },
       },
-    },
-    include: smsAuditInclude,
-  });
+      include: smsAuditInclude,
+    });
 
-  if (existing) {
-    return {
-      status: 'DUPLICATE' as const,
-      item: existing,
-    };
+    if (existing) {
+      return {
+        status: 'DUPLICATE' as const,
+        item: existing,
+      };
+    }
   }
 
   const senderBrandKey = matchBankFromSmsSender(data.sender);
@@ -171,24 +210,26 @@ export const ingestSms = async (
           include: smsAuditInclude,
         });
 
-        await createNotification(
-          {
-            userId,
-            type: NotificationType.SYSTEM,
-            title: 'Auto-posted SMS transaction',
-            message: `${parsed.title} (${parsed.currency} ${parsed.amount.toFixed(2)}) from ${data.sender.trim()} was automatically recorded.`,
-            entityType: 'SmsAuditItem',
-            entityId: created.id,
-            metadata: {
-              sender: created.sender,
-              amount: parsed.amount,
-              type: parsed.type,
-              title: parsed.title,
-              postedTransactionId: createdTx.id,
+        if (!options.skipNotification) {
+          await createNotification(
+            {
+              userId,
+              type: NotificationType.SYSTEM,
+              title: 'Auto-posted SMS transaction',
+              message: `${parsed.title} (${parsed.currency} ${parsed.amount.toFixed(2)}) from ${data.sender.trim()} was automatically recorded.`,
+              entityType: 'SmsAuditItem',
+              entityId: created.id,
+              metadata: {
+                sender: created.sender,
+                amount: parsed.amount,
+                type: parsed.type,
+                title: parsed.title,
+                postedTransactionId: createdTx.id,
+              },
             },
-          },
-          tx,
-        );
+            tx,
+          );
+        }
 
         await createAuditLog(
           {
@@ -250,23 +291,25 @@ export const ingestSms = async (
         include: smsAuditInclude,
       });
 
-      await createNotification(
-        {
-          userId,
-          type: NotificationType.SYSTEM,
-          title: 'New SMS transaction for review',
-          message: `${parsed.title} (${parsed.currency} ${parsed.amount.toFixed(2)}) detected from ${data.sender.trim()}`,
-          entityType: 'SmsAuditItem',
-          entityId: created.id,
-          metadata: {
-            sender: created.sender,
-            amount: parsed.amount,
-            type: parsed.type,
-            title: parsed.title,
+      if (!options.skipNotification) {
+        await createNotification(
+          {
+            userId,
+            type: NotificationType.SYSTEM,
+            title: 'New SMS transaction for review',
+            message: `${parsed.title} (${parsed.currency} ${parsed.amount.toFixed(2)}) detected from ${data.sender.trim()}`,
+            entityType: 'SmsAuditItem',
+            entityId: created.id,
+            metadata: {
+              sender: created.sender,
+              amount: parsed.amount,
+              type: parsed.type,
+              title: parsed.title,
+            },
           },
-        },
-        tx,
-      );
+          tx,
+        );
+      }
 
       await createAuditLog(
         {
@@ -318,69 +361,243 @@ export const ingestSmsBatch = async (
   items: IngestSmsInput[],
   metadata: RequestMetadata,
 ) => {
-  const seenHashes = new Set<string>();
-  const results: Array<{
+  type BatchResult = {
     index: number;
     status: 'QUEUED' | 'AUTO_POSTED' | 'DUPLICATE' | 'IGNORED' | 'ERROR';
     item?: unknown;
     transactionId?: string | null;
     reason?: string;
-  }> = [];
+  };
 
-  for (let index = 0; index < items.length; index++) {
-    const entry = items[index];
-    try {
-      const receivedAt = entry.receivedAt ? new Date(entry.receivedAt) : new Date();
-      const dedupeHash = computeSmsDedupeHash(
-        userId,
-        entry.sender,
-        entry.rawMessage,
-        receivedAt,
-      );
+  if (items.length === 0) {
+    return { results: [] as BatchResult[] };
+  }
 
-      if (seenHashes.has(dedupeHash)) {
-        const existing = await prisma.smsAuditItem.findUnique({
-          where: { userId_dedupeHash: { userId, dedupeHash } },
-          include: smsAuditInclude,
+  // 1. Precompute receivedAt & dedupeHash for every item in the batch
+  const prepared = items.map((entry, index) => {
+    const receivedAt = entry.receivedAt ? new Date(entry.receivedAt) : new Date();
+    const dedupeHash = computeSmsDedupeHash(userId, entry.sender, entry.rawMessage, receivedAt);
+    return { index, entry, receivedAt, dedupeHash };
+  });
+
+  const uniqueHashes = [...new Set(prepared.map((p) => p.dedupeHash))];
+
+  // 2. Hoist categories, accounts, user currency, and existing dedupe items ONCE per batch
+  const [categories, accounts, user, existingRows] = await Promise.all([
+    prisma.category.findMany({ where: { userId } }),
+    prisma.account.findMany({ where: { userId } }),
+    prisma.user.findUnique({ where: { id: userId }, select: { currency: true } }),
+    prisma.smsAuditItem.findMany({
+      where: { userId, dedupeHash: { in: uniqueHashes } },
+      include: smsAuditInclude,
+    }),
+  ]);
+
+  const parseContext: BankSmsParseContext = {
+    categories,
+    accounts,
+    currency: user?.currency || 'LKR',
+  };
+  const ownedAccountIds = new Set(accounts.map((a) => a.id));
+  const existingByHash = new Map(existingRows.map((row) => [row.dedupeHash, row]));
+
+  const results = new Array<BatchResult>(items.length);
+
+  // 3. Classify DB duplicates, invalid accounts, and intra-batch duplicates before parsing
+  type WorkItem = (typeof prepared)[number];
+  const toProcess: WorkItem[] = [];
+  const intraBatchDuplicates = new Map<string, number[]>();
+  const primaryByHash = new Map<string, number>();
+
+  for (const item of prepared) {
+    if (item.entry.accountId && !ownedAccountIds.has(item.entry.accountId)) {
+      results[item.index] = {
+        index: item.index,
+        status: 'ERROR',
+        reason: 'Invalid account',
+      };
+      continue;
+    }
+
+    const dbExisting = existingByHash.get(item.dedupeHash);
+    if (dbExisting) {
+      results[item.index] = {
+        index: item.index,
+        status: 'DUPLICATE',
+        item: dbExisting,
+      };
+      continue;
+    }
+
+    if (primaryByHash.has(item.dedupeHash)) {
+      const dupList = intraBatchDuplicates.get(item.dedupeHash) ?? [];
+      dupList.push(item.index);
+      intraBatchDuplicates.set(item.dedupeHash, dupList);
+      continue;
+    }
+
+    primaryByHash.set(item.dedupeHash, item.index);
+    toProcess.push(item);
+  }
+
+  // 4. Parse unique candidate items with bounded concurrency (5 workers)
+  const parsedCandidates = await runWithConcurrency(
+    toProcess,
+    BATCH_PARSE_CONCURRENCY,
+    async (work) => {
+      try {
+        const parsed = await parseBankSms(userId, {
+          sender: work.entry.sender,
+          rawMessage: work.entry.rawMessage,
+          receivedAt: work.receivedAt,
+          accountId: work.entry.accountId,
+          context: parseContext,
         });
-        results.push({
-          index,
-          status: 'DUPLICATE',
-          item: existing ?? undefined,
-        });
-        continue;
+        return { work, parsed, error: null as unknown };
+      } catch (error) {
+        return { work, parsed: null, error };
       }
+    },
+  );
 
-      const outcome = await ingestSms(userId, entry, metadata);
+  // 5. Persist parsed items sequentially (avoiding account-row lock contention on autoPost)
+  //    with per-item notifications suppressed.
+  let queuedCount = 0;
+  let autoPostedCount = 0;
+
+  for (const candidate of parsedCandidates) {
+    const { work, parsed, error } = candidate;
+    const dupIndices = intraBatchDuplicates.get(work.dedupeHash) ?? [];
+
+    if (error || !parsed) {
+      const reason = error instanceof Error ? error.message : 'Failed to ingest SMS item';
+      results[work.index] = { index: work.index, status: 'ERROR', reason };
+      for (const dupIdx of dupIndices) {
+        results[dupIdx] = { index: dupIdx, status: 'ERROR', reason };
+      }
+      continue;
+    }
+
+    if (!parsed.isTransactional) {
+      results[work.index] = {
+        index: work.index,
+        status: 'IGNORED',
+        reason: parsed.reason,
+      };
+      for (const dupIdx of dupIndices) {
+        results[dupIdx] = {
+          index: dupIdx,
+          status: 'IGNORED',
+          reason: parsed.reason,
+        };
+      }
+      continue;
+    }
+
+    try {
+      const outcome = await ingestSms(userId, work.entry, metadata, {
+        parseContext,
+        skipAccountLookup: true,
+        skipExistingLookup: true,
+        skipNotification: true,
+        precomputedReceivedAt: work.receivedAt,
+        precomputedDedupeHash: work.dedupeHash,
+        preParsed: parsed,
+      });
+
+      if (outcome.status === 'QUEUED') queuedCount += 1;
+      else if (outcome.status === 'AUTO_POSTED') autoPostedCount += 1;
+
       if (
         outcome.status === 'QUEUED' ||
         outcome.status === 'AUTO_POSTED' ||
         outcome.status === 'DUPLICATE'
       ) {
-        seenHashes.add(dedupeHash);
-        results.push({
-          index,
+        results[work.index] = {
+          index: work.index,
           status: outcome.status,
           item: outcome.item,
           transactionId: 'transactionId' in outcome ? outcome.transactionId : null,
-        });
+        };
+        for (const dupIdx of dupIndices) {
+          results[dupIdx] = {
+            index: dupIdx,
+            status: 'DUPLICATE',
+            item: outcome.item,
+          };
+        }
       } else {
-        results.push({
-          index,
+        results[work.index] = {
+          index: work.index,
           status: 'IGNORED',
           reason: outcome.reason,
-        });
+        };
+        for (const dupIdx of dupIndices) {
+          results[dupIdx] = {
+            index: dupIdx,
+            status: 'IGNORED',
+            reason: outcome.reason,
+          };
+        }
       }
-    } catch (error) {
-      results.push({
-        index,
-        status: 'ERROR',
-        reason: error instanceof Error ? error.message : 'Failed to ingest SMS item',
-      });
+    } catch (persistError) {
+      const reason =
+        persistError instanceof Error ? persistError.message : 'Failed to ingest SMS item';
+      results[work.index] = { index: work.index, status: 'ERROR', reason };
+      for (const dupIdx of dupIndices) {
+        results[dupIdx] = { index: dupIdx, status: 'ERROR', reason };
+      }
     }
   }
 
+  // 6. Emit at most ONE summary notification for the entire batch
+  const totalProcessed = queuedCount + autoPostedCount;
+  if (totalProcessed > 0) {
+    const parts: string[] = [];
+    if (queuedCount > 0) parts.push(`${queuedCount} queued for review`);
+    if (autoPostedCount > 0) parts.push(`${autoPostedCount} auto-posted`);
+    await createNotification({
+      userId,
+      type: NotificationType.SYSTEM,
+      title: 'SMS batch sync complete',
+      message: `Processed ${totalProcessed} SMS transaction${totalProcessed === 1 ? '' : 's'}: ${parts.join(', ')}.`,
+      entityType: 'SmsAuditBatch',
+      metadata: {
+        queuedCount,
+        autoPostedCount,
+        batchSize: items.length,
+      },
+    });
+  }
+
   return { results };
+};
+
+export const getSmsAuditCounts = async (userId: string) => {
+  const grouped = await prisma.smsAuditItem.groupBy({
+    by: ['status'],
+    where: { userId },
+    _count: { _all: true },
+  });
+
+  const counts = {
+    pending: 0,
+    approved: 0,
+    edited: 0,
+    rejected: 0,
+    total: 0,
+  };
+
+  for (const row of grouped) {
+    const count = row._count._all;
+    counts.total += count;
+    if (row.status === SmsAuditStatus.PENDING) counts.pending = count;
+    else if (row.status === SmsAuditStatus.APPROVED) counts.approved = count;
+    else if (row.status === SmsAuditStatus.EDITED) counts.edited = count;
+    else if (row.status === SmsAuditStatus.REJECTED) counts.rejected = count;
+  }
+
+  return counts;
 };
 
 export const listSmsAuditItems = async (userId: string, query: SmsAuditQuery) => {

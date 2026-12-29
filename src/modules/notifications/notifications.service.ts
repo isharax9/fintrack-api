@@ -122,6 +122,22 @@ export const createNotification = async (
   input: CreateNotificationInput,
   client: NotificationTx = prisma,
 ) => {
+  // SYSTEM notifications have no user preference gate and never dispatch email —
+  // skip the redundant user.findUnique round-trip.
+  if (input.type === NotificationType.SYSTEM) {
+    return client.notification.create({
+      data: {
+        userId: input.userId,
+        type: input.type,
+        title: input.title,
+        message: input.message,
+        entityType: input.entityType,
+        entityId: input.entityId,
+        metadata: input.metadata,
+      },
+    });
+  }
+
   const preferenceField = preferenceFieldByType[input.type];
 
   // Look up user to check notification preference and get email/name for email dispatch

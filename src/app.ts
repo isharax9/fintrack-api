@@ -1,6 +1,8 @@
 import Fastify, { FastifyInstance } from 'fastify';
 import { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
+import compress from '@fastify/compress';
 import cookie from '@fastify/cookie';
+import etag from '@fastify/etag';
 import multipart from '@fastify/multipart';
 import { authenticate } from './middleware/authenticate';
 
@@ -30,6 +32,7 @@ import notificationsRoutes from './modules/notifications/notifications.routes';
 import loansRoutes from './modules/loans/loans.routes';
 import fixedDepositsRoutes from './modules/fixedDeposits/fixedDeposits.routes';
 import smsAuditRoutes from './modules/smsAudit/smsAudit.routes';
+import syncRoutes from './modules/sync/sync.routes';
 import { errorHandler, notFound } from './utils/errors';
 import { healthResponse, readinessResponse } from './utils/openapi';
 import { prisma } from './config/db';
@@ -138,6 +141,18 @@ export function buildApp() {
   app.register(corsPlugin);
   app.register(helmetPlugin);
   app.register(rateLimitPlugin);
+  // Register ETag before compress (and both before any route-registering plugins like swagger)
+  // so weak ETags are computed on uncompressed payloads and matching If-None-Match requests
+  // return 304 without wasting CPU on compression.
+  app.register(etag, {
+    algorithm: 'fnv1a',
+    weak: true,
+  });
+  app.register(compress, {
+    global: true,
+    threshold: 1024,
+    encodings: ['br', 'gzip', 'deflate'],
+  });
   app.register(swaggerPlugin);
   app.register(cookie);
   app.register(multipart, {
@@ -146,6 +161,22 @@ export function buildApp() {
       fileSize: 10 * 1024 * 1024,
     },
   });
+
+  // Enable private conditional caching (ETag / 304 Not Modified) for authenticated API GETs
+  // without permitting shared/proxy caching of user financial data.
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (
+      request.method === 'GET' &&
+      request.url.startsWith('/api/') &&
+      Boolean(request.headers.authorization) &&
+      reply.statusCode === 200 &&
+      !reply.hasHeader('cache-control')
+    ) {
+      reply.header('Cache-Control', 'private, no-cache');
+    }
+    return payload;
+  });
+
   app.register(healthRoutes);
 
   // Register API Routes
@@ -168,6 +199,7 @@ export function buildApp() {
   app.register(loansRoutes, { prefix: '/api/loans' });
   app.register(fixedDepositsRoutes, { prefix: '/api/fixed-deposits' });
   app.register(smsAuditRoutes, { prefix: '/api/sms-audit' });
+  app.register(syncRoutes, { prefix: '/api/sync' });
 
   const cronTasks = env.ENABLE_CRON ? initCronJobs() : [];
   if (env.ENABLE_CRON) {

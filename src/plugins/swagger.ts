@@ -48,6 +48,10 @@ export default fp(async (fastify) => {
         { name: 'Exports' },
         { name: 'Audit' },
         { name: 'Notifications' },
+        { name: 'Loans' },
+        { name: 'Fixed Deposits' },
+        { name: 'SMS Audit' },
+        { name: 'Sync' },
       ],
     },
   });

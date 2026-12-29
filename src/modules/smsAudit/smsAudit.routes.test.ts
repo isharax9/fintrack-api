@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   ingestSms: vi.fn(),
   ingestSmsBatch: vi.fn(),
   listSmsAuditItems: vi.fn(),
+  getSmsAuditCounts: vi.fn(),
   getSmsAuditItem: vi.fn(),
   updateSmsAuditItem: vi.fn(),
   approveSmsAuditItem: vi.fn(),
@@ -25,6 +26,7 @@ vi.mock('./smsAudit.service', () => ({
   ingestSms: mocks.ingestSms,
   ingestSmsBatch: mocks.ingestSmsBatch,
   listSmsAuditItems: mocks.listSmsAuditItems,
+  getSmsAuditCounts: mocks.getSmsAuditCounts,
   getSmsAuditItem: mocks.getSmsAuditItem,
   updateSmsAuditItem: mocks.updateSmsAuditItem,
   approveSmsAuditItem: mocks.approveSmsAuditItem,
@@ -221,6 +223,34 @@ describe('smsAudit routes', () => {
       item: { id: validCuid, status: 'APPROVED', amount: 2450, confidence: 0.95, account: null },
       transaction: { id: txId, amount: 2450, account: null },
     });
+    await app.close();
+  });
+
+  it('returns lightweight status counts on GET /api/sms-audit/counts', async () => {
+    const app = await buildTestApp();
+    mocks.getSmsAuditCounts.mockResolvedValue({
+      pending: 3,
+      approved: 10,
+      edited: 2,
+      rejected: 1,
+      total: 16,
+    });
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/sms-audit/counts',
+      headers: { authorization: 'Bearer token' },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      pending: 3,
+      approved: 10,
+      edited: 2,
+      rejected: 1,
+      total: 16,
+    });
+    expect(mocks.getSmsAuditItem).not.toHaveBeenCalled();
     await app.close();
   });
 });

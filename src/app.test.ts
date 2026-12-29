@@ -125,11 +125,13 @@ describe('app OpenAPI', () => {
       ['/api/sms-audit/ingest', 'post'],
       ['/api/sms-audit/ingest-batch', 'post'],
       ['/api/sms-audit', 'get'],
+      ['/api/sms-audit/counts', 'get'],
       ['/api/sms-audit/{id}', 'get'],
       ['/api/sms-audit/{id}', 'put'],
       ['/api/sms-audit/{id}/approve', 'post'],
       ['/api/sms-audit/{id}/reject', 'post'],
       ['/api/sms-audit/{id}', 'delete'],
+      ['/api/sync/bootstrap', 'get'],
     ] as const;
 
     for (const [url, method] of expectedRoutes) {
@@ -300,6 +302,35 @@ describe('app OpenAPI', () => {
         message: 'Unauthorized',
       },
     });
+
+    await app.close();
+  });
+
+  it('compresses responses above 1KB and supports ETag / 304 Not Modified', async () => {
+    const app = await buildTestApp();
+
+    const first = await app.inject({
+      method: 'GET',
+      url: '/openapi.json',
+      headers: {
+        'accept-encoding': 'gzip',
+      },
+    });
+
+    expect(first.statusCode).toBe(200);
+    expect(first.headers['content-encoding']).toBe('gzip');
+    expect(first.headers.etag).toMatch(/^W\/".+"$/);
+
+    const conditional = await app.inject({
+      method: 'GET',
+      url: '/openapi.json',
+      headers: {
+        'accept-encoding': 'gzip',
+        'if-none-match': String(first.headers.etag),
+      },
+    });
+
+    expect(conditional.statusCode).toBe(304);
 
     await app.close();
   });

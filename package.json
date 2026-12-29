@@ -21,9 +21,11 @@
     "prisma:migrate:dev": "prisma migrate dev"
   },
   "dependencies": {
+    "@fastify/compress": "^9.4.3",
     "@fastify/cookie": "^11.0.2",
     "@fastify/cors": "^11.2.0",
     "@fastify/env": "^6.0.0",
+    "@fastify/etag": "^6.2.2",
     "@fastify/helmet": "^13.0.2",
     "@fastify/multipart": "^10.0.0",
     "@fastify/rate-limit": "^10.3.0",
@@ -65,4 +67,3 @@
     "glob": "14.0.9"
   }
 }
-

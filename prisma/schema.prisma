@@ -162,6 +162,7 @@ model BudgetGoal {
   createdAt   DateTime @default(now())
 
   @@unique([userId, categoryId, month, year])
+  @@index([userId, year, month])
 }
 
 model EnvelopeTransfer {
@@ -203,6 +204,8 @@ model SavingsGoal {
   deadline      DateTime?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
+
+  @@index([userId])
 }
 
 model RecurringTransaction {
@@ -267,6 +270,7 @@ model RefreshSession {
 
   @@index([userId, revokedAt])
   @@index([familyId])
+  @@index([expiresAt])
 }
 
 model AuditLog {
@@ -394,6 +398,7 @@ model Loan {
   payments            LoanPayment[]
 
   @@index([userId, status])
+  @@index([userId, type, status])
   @@index([userId, nextDueDate])
 }
 

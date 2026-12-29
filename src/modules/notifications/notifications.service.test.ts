@@ -78,6 +78,22 @@ describe('notifications service', () => {
     expect(mocks.prisma.user.findUnique).toHaveBeenCalledOnce();
   });
 
+  it('skips redundant user.findUnique lookup for SYSTEM notifications', async () => {
+    const service = await import('./notifications.service');
+    mocks.prisma.notification.create.mockResolvedValue({ id: 'notification_sys_1' });
+
+    const result = await service.createNotification({
+      userId: 'user_1',
+      type: NotificationType.SYSTEM,
+      title: 'SMS batch sync complete',
+      message: 'Processed 5 SMS transactions',
+    });
+
+    expect(result).toEqual({ id: 'notification_sys_1' });
+    expect(mocks.prisma.user.findUnique).not.toHaveBeenCalled();
+    expect(mocks.prisma.notification.create).toHaveBeenCalledTimes(1);
+  });
+
   it('prevents marking another user notification as read', async () => {
     const service = await import('./notifications.service');
     mocks.prisma.notification.findFirst.mockResolvedValue(null);
