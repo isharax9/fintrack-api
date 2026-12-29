@@ -112,8 +112,17 @@ export const changePassword = async (userId: string, currentPassword: string, ne
   if (!isValid) throw badRequest('Incorrect current password');
 
   const hashedPassword = await hashPassword(newPassword);
-  await prisma.user.update({
-    where: { id: userId },
-    data: { password: hashedPassword },
+  await prisma.$transaction(async (tx) => {
+    await tx.user.update({
+      where: { id: userId },
+      data: { password: hashedPassword },
+    });
+    await tx.refreshSession.updateMany({
+      where: { userId, revokedAt: null },
+      data: {
+        revokedAt: new Date(),
+        revokeReason: 'PASSWORD_CHANGE',
+      },
+    });
   });
 };

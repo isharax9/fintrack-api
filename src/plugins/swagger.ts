@@ -1,8 +1,15 @@
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import fp from 'fastify-plugin';
+import { env } from '../config/env';
 
 export default fp(async (fastify) => {
+  const enableSwagger =
+    env.NODE_ENV !== 'production' || process.env.ENABLE_SWAGGER === 'true';
+  if (!enableSwagger) {
+    return;
+  }
+
   await fastify.register(swagger, {
     openapi: {
       info: {

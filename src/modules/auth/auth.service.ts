@@ -9,7 +9,7 @@ import { env } from '../../config/env';
 import crypto from 'crypto';
 import { createAuditLog } from '../audit/audit.service';
 import { hashOptional } from '../../utils/security';
-import { badRequest, conflict, emailNotVerified, unauthorized } from '../../utils/errors';
+import { AppError, badRequest, conflict, emailNotVerified, unauthorized } from '../../utils/errors';
 import { defaultCategories } from '../categories/defaultCategories';
 
 type SessionMetadata = {
@@ -38,20 +38,16 @@ const getRefreshExpiry = () =>
 
 const createSessionTokens = async (userId: string, metadata: SessionMetadata = {}) => {
   const expiresAt = getRefreshExpiry();
-  const userAgent = Array.isArray(metadata.userAgent)
-    ? metadata.userAgent[0]
-    : (typeof metadata.userAgent === 'string' ? metadata.userAgent : null);
-  const ip = Array.isArray(metadata.ip)
-    ? metadata.ip[0]
-    : (typeof metadata.ip === 'string' ? metadata.ip : null);
+  const userAgentHash = hashOptional(metadata.userAgent) ?? null;
+  const ipHash = hashOptional(metadata.ip) ?? null;
 
   const session = await prisma.refreshSession.create({
     data: {
       userId,
       tokenHash: `pending:${crypto.randomUUID()}`,
       familyId: crypto.randomUUID(),
-      userAgentHash: userAgent,
-      ipHash: ip,
+      userAgentHash,
+      ipHash,
       expiresAt,
     },
   });
@@ -92,7 +88,9 @@ export const register = async (input: RegisterInput, metadata: SessionMetadata =
       });
       if (redis) {
         await redis.set(`verify_email:${input.email}`, otp, 'EX', 15 * 60);
+        await redis.del(`verify_email_attempts:${input.email}`);
       }
+      verifyEmailMemoryAttempts.delete(input.email);
       try {
         await sendVerificationEmail(input.email, otp, existingUser.name);
       } catch (err) {
@@ -136,7 +134,9 @@ export const register = async (input: RegisterInput, metadata: SessionMetadata =
 
   if (redis) {
     await redis.set(`verify_email:${input.email}`, otp, 'EX', 15 * 60);
+    await redis.del(`verify_email_attempts:${input.email}`);
   }
+  verifyEmailMemoryAttempts.delete(input.email);
 
   try {
     await sendVerificationEmail(input.email, otp, user.name);
@@ -161,13 +161,62 @@ export const register = async (input: RegisterInput, metadata: SessionMetadata =
   };
 };
 
+const VERIFY_EMAIL_MAX_ATTEMPTS = 5;
+const VERIFY_EMAIL_TTL_MS = 15 * 60 * 1000;
+const verifyEmailMemoryAttempts = new Map<string, { count: number; expiresAt: number }>();
+
+const getVerifyEmailAttempts = async (email: string): Promise<number> => {
+  if (redis) {
+    const attemptsStr = await redis.get(`verify_email_attempts:${email}`);
+    return attemptsStr ? parseInt(attemptsStr, 10) : 0;
+  }
+  const entry = verifyEmailMemoryAttempts.get(email);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    verifyEmailMemoryAttempts.delete(email);
+    return 0;
+  }
+  return entry.count;
+};
+
+const setVerifyEmailAttempts = async (email: string, count: number): Promise<void> => {
+  if (redis) {
+    await redis.set(`verify_email_attempts:${email}`, count.toString(), 'EX', 15 * 60);
+    return;
+  }
+  verifyEmailMemoryAttempts.set(email, {
+    count,
+    expiresAt: Date.now() + VERIFY_EMAIL_TTL_MS,
+  });
+};
+
+const clearVerifyEmailAttempts = async (email: string): Promise<void> => {
+  if (redis) {
+    await redis.del(`verify_email_attempts:${email}`);
+  }
+  verifyEmailMemoryAttempts.delete(email);
+};
+
 export const verifyEmail = async (email: string, otp: string, metadata: SessionMetadata = {}) => {
   const user = await prisma.user.findUnique({ where: { email } });
   if (!user) throw badRequest('Invalid or expired verification code');
 
   if (user.isEmailVerified) {
-    const tokens = await createSessionTokens(user.id, metadata);
-    return { ...tokens, user: serializeUser(user), message: 'Account is already verified' };
+    throw badRequest('Account is already verified. Please log in.');
+  }
+
+  const attempts = await getVerifyEmailAttempts(email);
+  if (attempts >= VERIFY_EMAIL_MAX_ATTEMPTS) {
+    if (redis) {
+      await redis.del(`verify_email:${email}`);
+    }
+    await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        emailVerificationCode: null,
+        emailVerificationExpiresAt: null,
+      },
+    });
+    throw badRequest('Too many failed verification attempts. Please request a new code.');
   }
 
   let isValid = false;
@@ -187,8 +236,25 @@ export const verifyEmail = async (email: string, otp: string, metadata: SessionM
   }
 
   if (!isValid) {
+    const newAttempts = attempts + 1;
+    await setVerifyEmailAttempts(email, newAttempts);
+    if (newAttempts >= VERIFY_EMAIL_MAX_ATTEMPTS) {
+      if (redis) {
+        await redis.del(`verify_email:${email}`);
+      }
+      await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          emailVerificationCode: null,
+          emailVerificationExpiresAt: null,
+        },
+      });
+      throw badRequest('Too many failed verification attempts. Please request a new code.');
+    }
     throw badRequest('Invalid or expired verification code');
   }
+
+  await clearVerifyEmailAttempts(email);
 
   const updatedUser = await prisma.user.update({
     where: { id: user.id },
@@ -236,7 +302,9 @@ export const resendVerificationEmail = async (email: string) => {
 
   if (redis) {
     await redis.set(`verify_email:${email}`, otp, 'EX', 15 * 60);
+    await redis.del(`verify_email_attempts:${email}`);
   }
+  verifyEmailMemoryAttempts.delete(email);
 
   try {
     await sendVerificationEmail(email, otp, user.name);
@@ -287,6 +355,11 @@ export interface GoogleTokenPayload {
 }
 
 export const loginWithGoogle = async (idToken: string, metadata: SessionMetadata = {}) => {
+  const googleClientId = env.GOOGLE_CLIENT_ID?.trim();
+  if (!googleClientId) {
+    throw new AppError(503, 'SERVICE_UNAVAILABLE', 'Google authentication is not configured');
+  }
+
   let payload: GoogleTokenPayload;
 
   try {
@@ -311,8 +384,8 @@ export const loginWithGoogle = async (idToken: string, metadata: SessionMetadata
     throw unauthorized('Invalid Google token issuer');
   }
 
-  // Validate audience if client ID is configured
-  if (env.GOOGLE_CLIENT_ID && payload.aud !== env.GOOGLE_CLIENT_ID) {
+  // Validate audience against configured Google client ID (fail-closed)
+  if (payload.aud !== googleClientId) {
     throw unauthorized('Google client ID mismatch');
   }
 
@@ -397,8 +470,8 @@ export const refresh = async (refreshToken: string, metadata: SessionMetadata = 
   }
 
   if (session.tokenHash !== hashValue(refreshToken)) {
-    await prisma.refreshSession.update({
-      where: { id: session.id },
+    await prisma.refreshSession.updateMany({
+      where: { familyId: session.familyId, revokedAt: null },
       data: {
         revokedAt: new Date(),
         revokeReason: 'TOKEN_REUSE_DETECTED',
@@ -578,7 +651,7 @@ export const verifyOtp = async (email: string, otp: string) => {
   const resetToken = jwt.sign(
     { userId: user.id, purpose: 'password_reset', jti: tokenId },
     env.ACCESS_TOKEN_SECRET,
-    { expiresIn: '10m' },
+    { algorithm: 'HS256', expiresIn: '10m' },
   );
 
   await redis.set(`reset_token:${tokenId}`, user.id, 'EX', 10 * 60);
@@ -589,7 +662,9 @@ export const verifyOtp = async (email: string, otp: string) => {
 export const resetPassword = async (input: ResetPasswordInput, metadata: SessionMetadata = {}) => {
   let payload: { userId: string; purpose?: string; jti?: string };
   try {
-    payload = jwt.verify(input.resetToken, env.ACCESS_TOKEN_SECRET) as {
+    payload = jwt.verify(input.resetToken, env.ACCESS_TOKEN_SECRET, {
+      algorithms: ['HS256'],
+    }) as {
       userId: string;
       purpose?: string;
       jti?: string;

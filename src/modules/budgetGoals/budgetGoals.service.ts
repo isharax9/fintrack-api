@@ -333,38 +333,63 @@ export const fillEnvelopes = async (
   metadata: RequestMetadata,
 ) => {
   const { month, year, mode, fills } = input;
+  const categoryIds = [...new Set(fills.map((item) => item.categoryId))];
+
+  const ownedCategories = await prisma.category.findMany({
+    where: { id: { in: categoryIds }, userId },
+    select: { id: true },
+  });
+  if (ownedCategories.length !== categoryIds.length) {
+    throw badRequest('One or more categories do not belong to this user');
+  }
+
+  // Merge duplicate categoryIds in input so parallel transactional writes never collide
+  const mergedFills = new Map<string, number>();
+  for (const item of fills) {
+    if (mode === 'add') {
+      mergedFills.set(item.categoryId, (mergedFills.get(item.categoryId) ?? 0) + item.amount);
+    } else {
+      mergedFills.set(item.categoryId, item.amount);
+    }
+  }
 
   return prisma.$transaction(async (tx) => {
-    const results = [];
-    for (const item of fills) {
-      const existing = await tx.budgetGoal.findFirst({
-        where: { userId, categoryId: item.categoryId, month, year },
-      });
+    const existingGoals = await tx.budgetGoal.findMany({
+      where: { userId, categoryId: { in: categoryIds }, month, year },
+    });
+    const existingByCategory = new Map(existingGoals.map((goal) => [goal.categoryId, goal]));
 
+    const operations: Array<Promise<Prisma.BudgetGoalGetPayload<{ include: { category: true } }>>> = [];
+    for (const [categoryId, amount] of mergedFills.entries()) {
+      const existing = existingByCategory.get(categoryId);
       if (existing) {
         const newLimit = mode === 'add'
-          ? Number(existing.limitAmount) + item.amount
-          : item.amount;
-        const updated = await tx.budgetGoal.update({
-          where: { id: existing.id },
-          data: { limitAmount: newLimit },
-          include: { category: true },
-        });
-        results.push(updated);
-      } else if (item.amount > 0) {
-        const created = await tx.budgetGoal.create({
-          data: {
-            userId,
-            categoryId: item.categoryId,
-            month,
-            year,
-            limitAmount: item.amount,
-          },
-          include: { category: true },
-        });
-        results.push(created);
+          ? Number(existing.limitAmount) + amount
+          : amount;
+        operations.push(
+          tx.budgetGoal.update({
+            where: { id: existing.id },
+            data: { limitAmount: newLimit },
+            include: { category: true },
+          }),
+        );
+      } else if (amount > 0) {
+        operations.push(
+          tx.budgetGoal.create({
+            data: {
+              userId,
+              categoryId,
+              month,
+              year,
+              limitAmount: amount,
+            },
+            include: { category: true },
+          }),
+        );
       }
     }
+
+    const results = await Promise.all(operations);
 
     await createAuditLog({
       userId,

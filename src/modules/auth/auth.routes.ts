@@ -1,7 +1,14 @@
 import { FastifyInstance } from 'fastify';
 import { errorResponse, messageResponse, refreshSessionResponse } from '../../utils/openapi';
 import * as authController from './auth.controller';
-import { forgotPasswordRateLimit, loginRateLimit, verifyOtpRateLimit } from './authRateLimit';
+import {
+  forgotPasswordRateLimit,
+  loginRateLimit,
+  refreshRateLimit,
+  registerRateLimit,
+  resetPasswordRateLimit,
+  verifyOtpRateLimit,
+} from './authRateLimit';
 
 export default async function authRoutes(fastify: FastifyInstance) {
   const userResponse = {
@@ -37,6 +44,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
   };
 
   fastify.post('/register', {
+    config: { rateLimit: registerRateLimit },
     schema: {
       tags: ['Auth'],
       summary: 'Register a user (sends verification email)',
@@ -145,6 +153,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
   });
 
   fastify.post('/refresh', {
+    config: { rateLimit: refreshRateLimit },
     schema: {
       tags: ['Auth'],
       summary: 'Rotate refresh cookie and issue a new access token',
@@ -251,6 +260,7 @@ export default async function authRoutes(fastify: FastifyInstance) {
   });
 
   fastify.post('/reset-password', {
+    config: { rateLimit: resetPasswordRateLimit },
     schema: {
       tags: ['Auth'],
       summary: 'Reset password using reset token',

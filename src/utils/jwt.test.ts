@@ -10,7 +10,7 @@ describe('jwt utilities', () => {
     process.env.REDIS_URL = 'redis://localhost:6379';
     process.env.RESEND_API_KEY = 're_test_key';
 
-    const { signAccessToken, verifyAccessToken } = await import('./jwt');
+    const { signAccessToken, signRefreshToken, verifyAccessToken, verifyRefreshToken } = await import('./jwt');
 
     const token = signAccessToken({
       userId: 'user_123',
@@ -20,6 +20,18 @@ describe('jwt utilities', () => {
     expect(verifyAccessToken(token)).toMatchObject({
       userId: 'user_123',
       sessionId: 'session_123',
+      purpose: 'access',
+    });
+
+    const refreshToken = signRefreshToken({
+      userId: 'user_123',
+      sessionId: 'session_123',
+    });
+
+    expect(verifyRefreshToken(refreshToken)).toMatchObject({
+      userId: 'user_123',
+      sessionId: 'session_123',
+      purpose: 'refresh',
     });
   });
 });

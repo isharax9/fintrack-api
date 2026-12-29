@@ -81,10 +81,13 @@ async function healthRoutes(fastify: FastifyInstance) {
         return { status: 'ok', latencyMs: Date.now() - startedAt };
       } catch (error) {
         request.log.warn({ err: error }, 'Readiness probe failed');
+        const isProd = env.NODE_ENV === 'production' || process.env.NODE_ENV === 'production';
         return {
           status: 'error',
           latencyMs: Date.now() - startedAt,
-          message: error instanceof Error ? error.message : 'Dependency check failed',
+          message: isProd
+            ? 'Dependency check failed'
+            : (error instanceof Error ? error.message : 'Dependency check failed'),
         };
       }
     };

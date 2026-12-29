@@ -1,6 +1,34 @@
 import { z } from 'zod';
 
-const envSchema = z.object({
+export const parseEnvBoolean = (val: unknown): unknown => {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') {
+    const normalized = val.trim().toLowerCase();
+    if (
+      normalized === '' ||
+      normalized === 'false' ||
+      normalized === '0' ||
+      normalized === 'no' ||
+      normalized === 'off'
+    ) {
+      return false;
+    }
+    if (
+      normalized === 'true' ||
+      normalized === '1' ||
+      normalized === 'yes' ||
+      normalized === 'on'
+    ) {
+      return true;
+    }
+  }
+  return val;
+};
+
+const envBoolean = z.preprocess(parseEnvBoolean, z.boolean().default(false));
+
+export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   DATABASE_URL: z.string().url(),
   REDIS_URL: z.string().url(),
@@ -14,8 +42,8 @@ const envSchema = z.object({
   APP_NAME: z.string().default('FinTrack'),
   FRONTEND_URL: z.string().url().default('http://localhost:3000'),
   LOG_LEVEL: z.string().default('info'),
-  TRUST_PROXY: z.coerce.boolean().default(false),
-  ENABLE_CRON: z.coerce.boolean().default(false),
+  TRUST_PROXY: envBoolean,
+  ENABLE_CRON: envBoolean,
   PORT: z.coerce.number().default(5000),
   GEMINI_API_KEY: z.string().optional(),
   GOOGLE_CLIENT_ID: z.string().optional(),

@@ -26,15 +26,17 @@ const mocks = vi.hoisted(() => ({
   signRefreshToken: vi.fn(),
   verifyRefreshToken: vi.fn(),
   createAuditLog: vi.fn(),
-}));
-
-vi.mock('../../config/env', () => ({
   env: {
     ACCESS_TOKEN_SECRET: 'test-access-secret',
     REFRESH_TOKEN_SECRET: 'test-refresh-secret',
     ACCESS_TOKEN_EXPIRES_IN: '15m',
     REFRESH_TOKEN_EXPIRES_IN: '7d',
+    GOOGLE_CLIENT_ID: 'google-client-id-123' as string | undefined,
   },
+}));
+
+vi.mock('../../config/env', () => ({
+  env: mocks.env,
 }));
 
 vi.mock('../../config/db', () => ({ prisma: mocks.prisma }));
@@ -56,6 +58,7 @@ const sha256 = (value: string) => crypto.createHash('sha256').update(value).dige
 describe('auth service sessions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.env.GOOGLE_CLIENT_ID = 'google-client-id-123';
     mocks.prisma.$transaction.mockImplementation(async (callback) => callback(mocks.prisma));
   });
 
@@ -89,6 +92,8 @@ describe('auth service sessions', () => {
         userId: 'user_1',
         tokenHash: expect.stringMatching(/^pending:/),
         familyId: expect.any(String),
+        ipHash: sha256('127.0.0.1'),
+        userAgentHash: sha256('vitest'),
         expiresAt: expect.any(Date),
       }),
     });
@@ -130,11 +135,12 @@ describe('auth service sessions', () => {
     });
   });
 
-  it('revokes the session when an old refresh token is reused', async () => {
+  it('revokes the entire token family when an old refresh token is reused', async () => {
     const authService = await import('./auth.service');
     mocks.verifyRefreshToken.mockReturnValue({ userId: 'user_1', sessionId: 'session_1' });
     mocks.prisma.refreshSession.findFirst.mockResolvedValue({
       id: 'session_1',
+      familyId: 'family_1',
       userId: 'user_1',
       tokenHash: sha256('rotated-refresh-token'),
       revokedAt: null,
@@ -145,12 +151,70 @@ describe('auth service sessions', () => {
       statusCode: 401,
       code: 'UNAUTHORIZED',
     });
-    expect(mocks.prisma.refreshSession.update).toHaveBeenCalledWith({
-      where: { id: 'session_1' },
+    expect(mocks.prisma.refreshSession.updateMany).toHaveBeenCalledWith({
+      where: { familyId: 'family_1', revokedAt: null },
       data: expect.objectContaining({
         revokedAt: expect.any(Date),
         revokeReason: 'TOKEN_REUSE_DETECTED',
       }),
+    });
+  });
+
+  it('rejects verifyEmail for an already-verified account and NEVER mints tokens', async () => {
+    const authService = await import('./auth.service');
+    mocks.prisma.user.findUnique.mockResolvedValue({
+      id: 'user_verified',
+      email: 'victim@example.com',
+      password: 'hashed-password',
+      isEmailVerified: true,
+    });
+
+    await expect(
+      authService.verifyEmail('victim@example.com', '000000', { ip: '10.0.0.1' }),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'BAD_REQUEST',
+      message: 'Account is already verified. Please log in.',
+    });
+
+    expect(mocks.prisma.refreshSession.create).not.toHaveBeenCalled();
+    expect(mocks.signAccessToken).not.toHaveBeenCalled();
+    expect(mocks.signRefreshToken).not.toHaveBeenCalled();
+  });
+
+  it('locks out verifyEmail after 5 failed attempts and clears DB verification code', async () => {
+    const authService = await import('./auth.service');
+    mocks.prisma.user.findUnique.mockResolvedValue({
+      id: 'user_unverified',
+      email: 'lockout@example.com',
+      password: 'hashed-password',
+      isEmailVerified: false,
+      emailVerificationCode: '654321',
+      emailVerificationExpiresAt: new Date(Date.now() + 60_000),
+    });
+
+    for (let i = 0; i < 4; i++) {
+      await expect(
+        authService.verifyEmail('lockout@example.com', '111111'),
+      ).rejects.toMatchObject({
+        statusCode: 400,
+        message: 'Invalid or expired verification code',
+      });
+    }
+
+    await expect(
+      authService.verifyEmail('lockout@example.com', '111111'),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: 'Too many failed verification attempts. Please request a new code.',
+    });
+
+    expect(mocks.prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'user_unverified' },
+      data: {
+        emailVerificationCode: null,
+        emailVerificationExpiresAt: null,
+      },
     });
   });
 
@@ -258,6 +322,7 @@ describe('auth service sessions', () => {
         ok: true,
         json: async () => ({
           iss: 'https://accounts.google.com',
+          aud: 'google-client-id-123',
           sub: 'google_123',
           email: 'user@example.com',
           email_verified: 'true',
@@ -295,6 +360,7 @@ describe('auth service sessions', () => {
         ok: true,
         json: async () => ({
           iss: 'https://accounts.google.com',
+          aud: 'google-client-id-123',
           sub: 'google_456',
           email: 'newuser@example.com',
           email_verified: true,
@@ -335,6 +401,7 @@ describe('auth service sessions', () => {
         ok: true,
         json: async () => ({
           iss: 'https://accounts.google.com',
+          aud: 'google-client-id-123',
           sub: 'google_789',
           email: 'unverified@example.com',
           email_verified: 'false',
@@ -343,6 +410,39 @@ describe('auth service sessions', () => {
 
       await expect(authService.loginWithGoogle('unverified-token')).rejects.toMatchObject({
         statusCode: 401,
+      });
+    });
+
+    it('fails closed with 503 when GOOGLE_CLIENT_ID is not configured', async () => {
+      const authService = await import('./auth.service');
+      mocks.env.GOOGLE_CLIENT_ID = undefined;
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      await expect(authService.loginWithGoogle('any-token')).rejects.toMatchObject({
+        statusCode: 503,
+        code: 'SERVICE_UNAVAILABLE',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects Google token with mismatched audience', async () => {
+      const authService = await import('./auth.service');
+
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          iss: 'https://accounts.google.com',
+          aud: 'other-apps-client-id',
+          sub: 'google_999',
+          email: 'user@example.com',
+          email_verified: true,
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        }),
+      } as any);
+
+      await expect(authService.loginWithGoogle('wrong-aud-token')).rejects.toMatchObject({
+        statusCode: 401,
+        message: 'Google client ID mismatch',
       });
     });
   });

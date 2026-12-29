@@ -275,4 +275,32 @@ describe('app OpenAPI', () => {
 
     await app.close();
   });
+
+  it('rejects a password_reset JWT when presented as a Bearer access token on /api/user/me', async () => {
+    const app = await buildTestApp();
+    const jwt = await import('jsonwebtoken');
+    const resetToken = jwt.default.sign(
+      { userId: 'user_1', purpose: 'password_reset', jti: 'reset-jti-1' },
+      process.env.ACCESS_TOKEN_SECRET!,
+      { algorithm: 'HS256', expiresIn: '10m' },
+    );
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/user/me',
+      headers: {
+        authorization: `Bearer ${resetToken}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toMatchObject({
+      error: {
+        code: 'UNAUTHORIZED',
+        message: 'Unauthorized',
+      },
+    });
+
+    await app.close();
+  });
 });

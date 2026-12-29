@@ -11,7 +11,15 @@ export const authenticate = async (request: FastifyRequest, reply: FastifyReply)
 
     const token = authHeader.split(' ')[1];
     const decoded = verifyAccessToken(token);
-    
+
+    if (!decoded || typeof decoded !== 'object' || !decoded.userId) {
+      throw unauthorized();
+    }
+
+    if (decoded.purpose && decoded.purpose !== 'access') {
+      throw unauthorized();
+    }
+
     // Attach user payload to request
     (request as any).user = decoded;
   } catch (error) {

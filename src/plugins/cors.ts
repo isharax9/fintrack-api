@@ -6,16 +6,21 @@ import { forbidden } from '../utils/errors';
 const PRODUCTION_FRONTEND_ORIGIN = 'https://fintrack.helasoft.tech';
 
 export default fp(async (fastify) => {
+  const isProd = env.NODE_ENV === 'production';
   const allowedOrigins = new Set([
     env.FRONTEND_URL,
     PRODUCTION_FRONTEND_ORIGIN,
-    'http://localhost:3000',
-    'http://localhost:3001',
-    'http://localhost:3002',
-    'http://127.0.0.1:3000',
-    'http://127.0.0.1:3001',
-    'http://127.0.0.1:3002',
-    'http://[::1]:3000',
+    ...(isProd
+      ? []
+      : [
+          'http://localhost:3000',
+          'http://localhost:3001',
+          'http://localhost:3002',
+          'http://127.0.0.1:3000',
+          'http://127.0.0.1:3001',
+          'http://127.0.0.1:3002',
+          'http://[::1]:3000',
+        ]),
   ]);
 
   const isLocalOrigin = (origin: string) =>
@@ -23,8 +28,13 @@ export default fp(async (fastify) => {
 
   fastify.register(cors, {
     origin: (origin, cb) => {
-      // Allow server-to-server calls. In production, only allow configured frontend origins.
-      if (!origin || allowedOrigins.has(origin) || (env.NODE_ENV !== 'production' && isLocalOrigin(origin))) {
+      // Allow server-to-server calls. In production, only allow configured non-local frontend origins.
+      if (
+        !origin ||
+        (isProd
+          ? allowedOrigins.has(origin) && !isLocalOrigin(origin)
+          : allowedOrigins.has(origin) || isLocalOrigin(origin))
+      ) {
         cb(null, true);
         return;
       }

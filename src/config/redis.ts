@@ -7,10 +7,17 @@ const createRedisClient = () => {
   }
 
   const url = new URL(env.REDIS_URL);
+  const tls =
+    url.protocol === 'rediss:'
+      ? {
+          rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false',
+        }
+      : undefined;
+
   const client = new Redis(env.REDIS_URL, {
     connectTimeout: 5000,
     maxRetriesPerRequest: 1,
-    tls: url.protocol === 'rediss:' ? { rejectUnauthorized: false } : undefined,
+    tls,
   });
 
   client.on('error', (error) => {

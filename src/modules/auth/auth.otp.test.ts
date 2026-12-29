@@ -145,4 +145,33 @@ describe('auth OTP & reset token flow with Redis', () => {
       }),
     ).rejects.toThrow('Reset token has expired or already been used');
   });
+
+  it('locks out verifyEmail after 5 failed attempts in Redis and clears stored code', async () => {
+    const authService = await import('./auth.service');
+    mocks.prisma.user.findUnique.mockResolvedValue({
+      id: 'user_1',
+      email: 'verify@example.com',
+      isEmailVerified: false,
+      emailVerificationCode: '123456',
+      emailVerificationExpiresAt: new Date(Date.now() + 60_000),
+    });
+    mocks.redis.get.mockImplementation(async (key: string) => {
+      if (key === 'verify_email_attempts:verify@example.com') return '4';
+      if (key === 'verify_email:verify@example.com') return '123456';
+      return null;
+    });
+
+    await expect(
+      authService.verifyEmail('verify@example.com', '999999'),
+    ).rejects.toThrow('Too many failed verification attempts. Please request a new code.');
+
+    expect(mocks.redis.del).toHaveBeenCalledWith('verify_email:verify@example.com');
+    expect(mocks.prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'user_1' },
+      data: {
+        emailVerificationCode: null,
+        emailVerificationExpiresAt: null,
+      },
+    });
+  });
 });

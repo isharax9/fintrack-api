@@ -112,4 +112,98 @@ describe('Goodbudget Envelopes system', () => {
       expect.anything(),
     );
   });
+
+  it('rejects fillEnvelopes when any categoryId does not belong to the authenticated user (IDOR protection)', async () => {
+    const { fillEnvelopes } = await import('./budgetGoals.service');
+
+    // Only 1 of 2 requested categories belongs to user_1
+    mocks.prisma.category.findMany.mockResolvedValue([{ id: 'cat_own' }]);
+
+    await expect(
+      fillEnvelopes(
+        'user_1',
+        {
+          month: 10,
+          year: 2026,
+          mode: 'set',
+          fills: [
+            { categoryId: 'cat_own', amount: 10000 },
+            { categoryId: 'cat_victim_other_tenant', amount: 5000 },
+          ],
+        },
+        { requestId: 'req_idor' },
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'BAD_REQUEST',
+    });
+
+    expect(mocks.prisma.category.findMany).toHaveBeenCalledWith({
+      where: { id: { in: ['cat_own', 'cat_victim_other_tenant'] }, userId: 'user_1' },
+      select: { id: true },
+    });
+    expect(mocks.prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('fills envelopes in bulk for owned categories using a single findMany instead of N+1 queries', async () => {
+    const { fillEnvelopes } = await import('./budgetGoals.service');
+
+    mocks.prisma.category.findMany.mockResolvedValue([
+      { id: 'cat_groceries' },
+      { id: 'cat_dining' },
+    ]);
+
+    const tx = {
+      budgetGoal: {
+        findMany: vi.fn().mockResolvedValue([
+          { id: 'bg_1', categoryId: 'cat_groceries', limitAmount: 20000 },
+        ]),
+        update: vi.fn().mockResolvedValue({
+          id: 'bg_1',
+          categoryId: 'cat_groceries',
+          limitAmount: 30000,
+          category: { id: 'cat_groceries', name: 'Groceries' },
+        }),
+        create: vi.fn().mockResolvedValue({
+          id: 'bg_2',
+          categoryId: 'cat_dining',
+          limitAmount: 12000,
+          category: { id: 'cat_dining', name: 'Dining' },
+        }),
+      },
+    };
+    mocks.prisma.$transaction.mockImplementation(async (cb) => cb(tx));
+
+    const results = await fillEnvelopes(
+      'user_1',
+      {
+        month: 10,
+        year: 2026,
+        mode: 'add',
+        fills: [
+          { categoryId: 'cat_groceries', amount: 10000 },
+          { categoryId: 'cat_dining', amount: 12000 },
+        ],
+      },
+      { requestId: 'req_fill' },
+    );
+
+    expect(tx.budgetGoal.findMany).toHaveBeenCalledTimes(1);
+    expect(tx.budgetGoal.update).toHaveBeenCalledWith({
+      where: { id: 'bg_1' },
+      data: { limitAmount: 30000 },
+      include: { category: true },
+    });
+    expect(tx.budgetGoal.create).toHaveBeenCalledWith({
+      data: {
+        userId: 'user_1',
+        categoryId: 'cat_dining',
+        month: 10,
+        year: 2026,
+        limitAmount: 12000,
+      },
+      include: { category: true },
+    });
+    expect(results).toHaveLength(2);
+  });
 });

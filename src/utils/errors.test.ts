@@ -70,4 +70,28 @@ describe('error formatting', () => {
     expect(conflictRes.statusCode).toBe(409);
     expect(conflictRes.body.error.code).toBe('CONFLICT');
   });
+
+  it('omits Prisma P2002 metadata in production to prevent schema leakage', () => {
+    const previousEnv = process.env.NODE_ENV;
+    const p2002 = new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+      code: 'P2002',
+      clientVersion: '5.22.0',
+      meta: { target: ['email'] },
+    });
+
+    try {
+      process.env.NODE_ENV = 'production';
+      const prodRes = formatErrorResponse(p2002, 'req-prod');
+      expect(prodRes.statusCode).toBe(409);
+      expect(prodRes.body.error.code).toBe('UNIQUE_CONSTRAINT_VIOLATION');
+      expect(prodRes.body.error).not.toHaveProperty('details');
+
+      process.env.NODE_ENV = 'test';
+      const devRes = formatErrorResponse(p2002, 'req-dev');
+      expect(devRes.statusCode).toBe(409);
+      expect(devRes.body.error.details).toEqual({ target: ['email'] });
+    } finally {
+      process.env.NODE_ENV = previousEnv;
+    }
+  });
 });

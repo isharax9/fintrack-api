@@ -85,13 +85,14 @@ export const formatErrorResponse = (error: unknown, requestId?: string) => {
   }
 
   if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+    const isProduction = process.env.NODE_ENV === 'production';
     return {
       statusCode: 409,
       body: {
         error: {
           code: 'UNIQUE_CONSTRAINT_VIOLATION',
           message: 'A record with these values already exists',
-          details: error.meta,
+          ...(isProduction ? {} : { details: error.meta }),
         },
         requestId,
       },
